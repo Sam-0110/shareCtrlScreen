@@ -22,7 +22,7 @@ in §8 as device-only and is answered by the U3.0 spike or a phase checklist.
 | S | This plan + structure ([10a](10a-STRUCTURE-AND-FLOWS.md)), adversarial review folded in, Microsoft references read | **in progress**: plan and 10a written, review folded in (§7), Microsoft references read and folded in (§8, §9). Open: the owner's answers to D3, D7 and D8 (§5) |
 | U1 | The viewer is told what the host's screen is doing | **complete** (`b6053f0`; review fixes `61cc9b1`, `832fe60`; CI fixes `5b1021a`, `9ae8e4a`, `26b4207`, `fce6796`; reviewed independently in two rounds, the keyframe rule in a third; CI green on Windows, macOS and Linux at `fce6796`), **device-pending**: [checklists/UNLOCK-U1.md](checklists/UNLOCK-U1.md). Nothing of it has run on a Windows device; known gap: §10 F3. As built: §4 U1 |
 | U2 | Service: session events; a sign-in no longer waits out the launch delay | **complete** (`b7d4787`, review fixes `0c31f97`; reviewed independently; CI green on Windows, macOS and Linux at `7884dd6`), **device-pending**: [checklists/UNLOCK-U2.md](checklists/UNLOCK-U2.md). The Windows half has run in CI's tests only, never as a service on a device. As built: §4 U2 |
-| U3 | The agent: the lock screen of a signed-in user | not started (begins with a device spike) |
+| U3 | The agent: the lock screen of a signed-in user | **U3.0 spike tool built** (`native/spikes/unlock-probe`, see the commit that adds it), **device run pending**: [checklists/UNLOCK-U3.0.md](checklists/UNLOCK-U3.0.md). It compiles and passes clippy for the Windows target and has never run on a device. Nothing of U3.1–U3.3 is built; they wait for the answers. As built: §4 U3.0 |
 | U4 | Ctrl+Alt+Del and Lock | not started |
 | U5 | UAC prompts | not started |
 | S6 | Structure and review for the sign-in screen | not started |
@@ -388,6 +388,23 @@ agent that does nothing.
   6. Does `GetNamedPipeServerSessionId` work on a client handle (10a §3.4)?
   7. Can the agent be the first process of a fresh job object created by the service (§8 row 6)?
   8. What does a secure screen saver look like to the agent (input desktop `ScreenSaver`)?
+  - **As built** (device run pending: [checklists/UNLOCK-U3.0.md](checklists/UNLOCK-U3.0.md)):
+    `native/spikes/unlock-probe`, a standalone crate outside the workspace that uses the shipped
+    `capture` and `codec` crates unchanged. `unlock-probe run` (administrator) installs a
+    temporary LocalSystem service, marked for deletion as soon as it starts. The service logs
+    each session event with a timestamp taken in the control handler, and launches the agent as
+    §3.7 of 10a specifies (own token, session id set, suspended, a fresh kill-on-close job:
+    item 7). The agent polls the input desktop (10 ms) and the lock state (50 ms) (items 5, 8).
+    It keeps one duplication and one encoder on one device across desktop switches and creates
+    a second encoder on each switch (items 2, 3). It serves a pipe that it and `unlock-probe
+    pipe-client` inspect from the client side (item 6). On each of the first `--attempts` locks
+    (never on a UAC prompt) it presses Space from a thread on `Default`, then from one on the
+    input desktop, moves the mouse, clears the box, types a marker (scan codes on the first
+    lock, `KEYEVENTF_UNICODE` on the second) and presses Enter, with a snapshot after each step
+    (items 1, 4). The checklist has an optional step that unlocks a throwaway account with its
+    real password, the definitive answer to item 1. Cross-checked from Linux only
+    (`cargo clippy --target x86_64-pc-windows-msvc -- -D warnings`); not yet built or run on
+    Windows.
 - U3.1 (no behaviour change) `capture::Duplicator` splits device creation from duplication; the
   `input` crate's keyboard hook moves behind a feature the agent does not enable; the handle leak
   in `InputDesktopFollower::follow` (`crates/elevation/src/desktop.rs:58`) is fixed.

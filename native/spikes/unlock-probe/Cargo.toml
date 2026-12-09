@@ -1,0 +1,60 @@
+# U3.0 spike (plans/10-REMOTE-UNLOCK.md §4 U3): answers, on a real Windows device,
+# the eight questions Microsoft's documentation leaves open before the SYSTEM agent
+# of U3 is built. Runs a throwaway LocalSystem service that launches a SYSTEM
+# process into the signed-in user's session, exactly as plans/10a §3.7 will launch
+# the agent, and logs what capture, encode, input and the pipe do on the lock
+# screen. Steps and the results table: plans/checklists/UNLOCK-U3.0.md.
+#
+# Deliberately NOT a workspace member: it is a device-only experiment that never
+# ships. The empty `[workspace]` table below stops cargo from treating `native/`
+# as its parent. It uses the shipped `capture` and `codec` crates unchanged, so
+# what it measures is what the host would do.
+[package]
+name = "unlock-probe"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.88"
+license = "Proprietary"
+publish = false
+
+[workspace]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+rust_2018_idioms = "warn"
+
+# Link the VC runtime statically, as `service/` does, so the probe runs on a
+# test machine without the Visual C++ Redistributable.
+[build-dependencies]
+static_vcruntime = "3.0"
+
+[target.'cfg(windows)'.dependencies]
+capture = { path = "../../crates/capture" }
+codec = { path = "../../crates/codec" }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
+]
