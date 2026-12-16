@@ -507,7 +507,16 @@ agent that does nothing.
     (`crates/codec/src/encode.rs:620`) activates the first hardware encoder `MFTEnumEx` lists,
     with no regard to the adapter of the capture device; on a PC with two GPUs that can be the
     other GPU's encoder. This affects the shipped host on such PCs (it encodes in software)
-    and is outside plan 10: a separate fix.
+    and is outside plan 10: a separate fix. **Fix built** (FIXCOMMIT): the encoder asks
+    `MFTEnum2` for the hardware encoders of the capture device's own adapter
+    (`MFT_ENUM_ADAPTER_LUID`), tries each in turn, falls back to every hardware encoder when
+    that list is empty or the call fails (the old behaviour), then to the software encoder;
+    it logs the encoders it found and which one it uses, shuts every activated MFT down
+    (`IMFActivate::ShutdownObject`, which it never did), and no longer leaks a reference to
+    each listed MFT. **Device-pending:** `unlock-probe capture-test` on this PC must print
+    `encoder: hardware`. If the capture adapter's own encoder fails too, the cause is not
+    the adapter and this fix only adds the log lines that show it. The decoder picks its
+    MFT the same way (`crates/codec/src/decode.rs:585`); not changed, not reported broken.
   - **U3.0 outcome:** items 1, 4, 5, 6 and 7 are answered on one PC; item 3 is answered for the
     screen on, with the change below; item 2 holds the software path on this PC; the display-off
     case (item 3) and the secure screen saver (item 8) are not yet seen. Four findings change

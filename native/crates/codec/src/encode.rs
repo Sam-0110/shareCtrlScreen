@@ -5,15 +5,50 @@
 //! (zero B-frames, CBR, single-slice, effectively-infinite GOP, low-latency
 //! mode). Keyframe strategy is LTR-recovery with forced IDR reserved for connect
 //! / total desync.
+//!
+//! ## Choosing the hardware encoder
+//!
+//! A PC can have more than one GPU (a discrete card and the processor's
+//! integrated graphics), and each registers its own hardware encoder MFT.
+//! `MFTEnumEx` lists them all with no regard to which GPU the capture device is
+//! on, and an MFT handed a device manager for another GPU's device fails to
+//! configure. So [`Encoder::new`] asks `MFTEnum2` for the encoders of the
+//! capture device's own adapter (`MFT_ENUM_ADAPTER_LUID`), tries each in order,
+//! and only then falls back to Microsoft's software encoder. If `MFTEnum2` fails
+//! or lists none for the adapter, it tries every hardware encoder `MFTEnumEx`
+//! lists, which is what the encoder did before, so no PC loses a hardware
+//! encoder it had.
+//!
+//! ## References
+//!
+//! - `MFTEnum2`: <https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mftenum2>
+//!   ("discover the hardware MFTs that correspond to a specific video adapter";
+//!   `MFT_ENUM_ADAPTER_LUID` requires `MFT_ENUM_FLAG_HARDWARE`, else `E_INVALIDARG`;
+//!   no matches is `S_OK` with a count of zero).
+//! - `MFT_ENUM_ADAPTER_LUID` (a `LUID`, set as a blob as the `MFTEnum2` examples
+//!   do; Windows 10 1703 and later):
+//!   <https://learn.microsoft.com/en-us/windows/win32/medfound/mft-enum-adapter-luid>
+//! - `MFT_FRIENDLY_NAME_Attribute` (set on the `IMFActivate` of a hardware MFT):
+//!   <https://learn.microsoft.com/en-us/windows/win32/medfound/mft-friendly-name-attribute>
+//! - `IMFActivate::ShutdownObject` ("If you create an object by calling
+//!   IMFActivate::ActivateObject, call ShutdownObject when you are done using
+//!   the object"):
+//!   <https://learn.microsoft.com/en-us/windows/win32/api/mfobjects/nf-mfobjects-imfactivate-shutdownobject>
+//! - `IDXGIDevice::GetAdapter` and `DXGI_ADAPTER_DESC::AdapterLuid`:
+//!   <https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgidevice-getadapter>,
+//!   <https://learn.microsoft.com/en-us/windows/win32/api/dxgi/ns-dxgi-dxgi_adapter_desc>
 
 use std::sync::Once;
 
 use windows::core::Interface;
+use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::CoTaskMemFree;
 
 use crate::variant::{boolv, u32v};
 use crate::{Codec, EncodedFrame, Error};
@@ -77,6 +112,9 @@ const MAX_QP: u32 = 32;
 /// read back from the GPU converter — used when a machine's hardware encoder for
 /// the negotiated codec is missing or broken.
 pub struct Encoder {
+    /// The activation object `transform` came from; shut down on drop, as
+    /// `IMFActivate::ShutdownObject`'s contract asks of whoever activated it.
+    activate: IMFActivate,
     transform: IMFTransform,
     /// Some for async (hardware) MFTs; sync software MFTs have no generator.
     events: Option<IMFMediaEventGenerator>,
@@ -98,34 +136,52 @@ pub struct Encoder {
 impl Encoder {
     /// Enumerate, instantiate and configure the MFT for `cfg.codec`, sharing
     /// `device` with capture so input textures need no cross-device copy (§5c).
-    /// If the hardware path fails **anywhere** during construction (some machines
-    /// have HW MFTs that enumerate but die on activation/configuration with
-    /// E_UNEXPECTED), retry the whole build against the software encoder.
+    /// Tries each hardware encoder of the device's own GPU in turn (module docs),
+    /// then Microsoft's software encoder. A hardware MFT can enumerate and still
+    /// fail anywhere in configuration (E_UNEXPECTED, E_FAIL), so each is built
+    /// end to end before it is accepted.
     pub fn new(device: &ID3D11Device, cfg: EncoderConfig) -> Result<Self, Error> {
         ensure_mf_startup();
-        match Self::build(device, cfg, true) {
-            Ok(enc) => Ok(enc),
-            Err(e) => {
-                tracing::warn!(
-                    "hardware {:?} encoder failed ({e}) — trying the software encoder",
-                    cfg.codec
-                );
-                Self::build(device, cfg, false)
+        let subtype = output_subtype(cfg.codec);
+        let mut last_error = None;
+        for mft in hardware_encoders(device, subtype) {
+            match Self::build(device, cfg, &mft.activate, true) {
+                Ok(enc) => {
+                    tracing::info!("hardware {:?} encoder in use: {}", cfg.codec, mft.name);
+                    return Ok(enc);
+                }
+                Err(e) => {
+                    tracing::warn!("hardware {:?} encoder {} failed ({e})", cfg.codec, mft.name);
+                    shutdown(&mft.activate);
+                    last_error = Some(e);
+                }
             }
         }
+        match last_error {
+            Some(e) => tracing::warn!(
+                "hardware {:?} encoder failed ({e}) — trying the software encoder",
+                cfg.codec
+            ),
+            None => tracing::warn!(
+                "no hardware {:?} encoder listed — trying the software encoder",
+                cfg.codec
+            ),
+        }
+        let activate = software_encoder(subtype)?.ok_or(Error::NoEncoder(cfg.codec))?;
+        Self::build(device, cfg, &activate, false).inspect_err(|_| shutdown(&activate))
     }
 
-    fn build(device: &ID3D11Device, cfg: EncoderConfig, is_hw: bool) -> Result<Self, Error> {
+    /// Activate `activate` and configure it end to end. On error the caller
+    /// shuts the activation object down.
+    fn build(
+        device: &ID3D11Device,
+        cfg: EncoderConfig,
+        activate: &IMFActivate,
+        is_hw: bool,
+    ) -> Result<Self, Error> {
         let subtype = output_subtype(cfg.codec);
-
-        // §5b enumerate/instantiate, matched on the desired output subtype.
-        let flags = if is_hw {
-            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER
-        } else {
-            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER
-        };
-        let transform =
-            enumerate_encoder_with(subtype, flags)?.ok_or(Error::NoEncoder(cfg.codec))?;
+        // SAFETY: a valid activation object from MFTEnum2/MFTEnumEx.
+        let transform: IMFTransform = unsafe { activate.ActivateObject()? };
         if !is_hw {
             tracing::warn!(
                 "no hardware {:?} encoder — using the software encoder (CPU)",
@@ -204,6 +260,7 @@ impl Encoder {
         );
 
         Ok(Self {
+            activate: activate.clone(),
             transform,
             events,
             codec_api,
@@ -604,44 +661,227 @@ fn output_subtype(codec: Codec) -> windows::core::GUID {
     }
 }
 
-/// §5b enumerate with explicit flags (hardware-async or software-sync) for the
-/// desired output subtype; activate the first result → `IMFTransform`.
-fn enumerate_encoder_with(
-    subtype: windows::core::GUID,
-    flags: MFT_ENUM_FLAG,
-) -> Result<Option<IMFTransform>, Error> {
+/// The flags of the hardware search (§5b). `MFTEnum2` requires
+/// `MFT_ENUM_FLAG_HARDWARE` whenever `MFT_ENUM_ADAPTER_LUID` is set.
+const HARDWARE_FLAGS: MFT_ENUM_FLAG = MFT_ENUM_FLAG(
+    MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0,
+);
+
+/// A hardware encoder MFT that was listed but not yet activated.
+struct HardwareMft {
+    activate: IMFActivate,
+    /// `MFT_FRIENDLY_NAME_Attribute`, quoted, for the log.
+    name: String,
+}
+
+/// The hardware encoders to try for `subtype`, best first: those of `device`'s
+/// own adapter, or, when that search fails or finds none, every hardware
+/// encoder (the encoder's behaviour before the adapter was matched). Never an
+/// error: an empty list means "use the software encoder", and each failure is
+/// logged here.
+fn hardware_encoders(device: &ID3D11Device, subtype: windows::core::GUID) -> Vec<HardwareMft> {
     let output_info = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: subtype,
     };
+    match adapter_of(device) {
+        Ok((luid, adapter)) => match enumerate_for_adapter(&output_info, luid) {
+            Ok(list) if !list.is_empty() => {
+                let list = describe(list);
+                tracing::info!(
+                    "hardware encoders for the capture adapter ({adapter}): {}",
+                    names(&list)
+                );
+                return list;
+            }
+            Ok(_) => tracing::info!(
+                "no hardware encoder listed for the capture adapter ({adapter}); trying every \
+                 hardware encoder"
+            ),
+            Err(e) => tracing::warn!(
+                "listing the capture adapter's hardware encoders failed ({e}); trying every \
+                 hardware encoder"
+            ),
+        },
+        Err(e) => tracing::warn!(
+            "reading the capture device's adapter failed ({e}); trying every hardware encoder"
+        ),
+    }
+    match enumerate(&output_info, HARDWARE_FLAGS) {
+        Ok(list) => {
+            let list = describe(list);
+            tracing::info!("hardware encoders on this PC: {}", names(&list));
+            list
+        }
+        Err(e) => {
+            tracing::warn!("listing the hardware encoders failed ({e})");
+            Vec::new()
+        }
+    }
+}
+
+/// The adapter `device` was created on: its LUID, and its name for the log.
+fn adapter_of(device: &ID3D11Device) -> Result<(LUID, String), Error> {
+    let dxgi: IDXGIDevice = device.cast()?;
+    // SAFETY: valid DXGI device; the returned adapter is released on drop.
+    let desc = unsafe { dxgi.GetAdapter()?.GetDesc()? };
+    let len = desc
+        .Description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(desc.Description.len());
+    let name = String::from_utf16_lossy(&desc.Description[..len]);
+    let luid = desc.AdapterLuid;
+    Ok((
+        luid,
+        format!("{name}, LUID {:08x}:{:08x}", luid.HighPart, luid.LowPart),
+    ))
+}
+
+/// `MFTEnum2` restricted to the adapter `luid`.
+fn enumerate_for_adapter(
+    output_info: &MFT_REGISTER_TYPE_INFO,
+    luid: LUID,
+) -> Result<Vec<IMFActivate>, Error> {
+    let mut attrs: Option<IMFAttributes> = None;
     let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut count: u32 = 0;
-    // SAFETY: out-array pointer/count pair per the MFTEnumEx contract.
+    // SAFETY: standard attribute store; the LUID is copied in as a blob of its
+    // own size, as the MFTEnum2 documentation's examples do. The out-array and
+    // count pair follow the MFTEnum2 contract and are taken over below.
+    unsafe {
+        MFCreateAttributes(&mut attrs, 1)?;
+        let attrs = attrs.ok_or(Error::Win(windows::core::Error::from_hresult(
+            windows::Win32::Foundation::E_POINTER,
+        )))?;
+        let bytes =
+            std::slice::from_raw_parts((&raw const luid).cast::<u8>(), std::mem::size_of::<LUID>());
+        attrs.SetBlob(&MFT_ENUM_ADAPTER_LUID, bytes)?;
+        MFTEnum2(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            HARDWARE_FLAGS,
+            None,
+            Some(output_info),
+            &attrs,
+            &mut activates,
+            &mut count,
+        )?;
+        Ok(take_activates(activates, count))
+    }
+}
+
+/// `MFTEnumEx` for encoders of `output_info` in the categories of `flags`.
+fn enumerate(
+    output_info: &MFT_REGISTER_TYPE_INFO,
+    flags: MFT_ENUM_FLAG,
+) -> Result<Vec<IMFActivate>, Error> {
+    let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count: u32 = 0;
+    // SAFETY: out-array and count pair per the MFTEnumEx contract, taken over
+    // below.
     unsafe {
         MFTEnumEx(
             MFT_CATEGORY_VIDEO_ENCODER,
             flags,
             None,
-            Some(&output_info),
+            Some(output_info),
             &mut activates,
             &mut count,
         )?;
+        Ok(take_activates(activates, count))
     }
-    if count == 0 || activates.is_null() {
-        return Ok(None);
-    }
-    // SAFETY: MFTEnumEx allocated `count` IMFActivate slots.
-    let slice = unsafe { std::slice::from_raw_parts(activates, count as usize) };
-    let first = slice[0].clone();
-    // Free the array (each retained IMFActivate is kept by clone above).
-    unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(activates as *const _)) };
+}
 
-    let Some(activate) = first else {
-        return Ok(None);
+/// Take ownership of the `count` references `MFTEnumEx`/`MFTEnum2` returned
+/// and free their array. Each slot holds one reference the caller must
+/// release; moving it out of the slot gives that reference to the returned
+/// `IMFActivate`, so none leaks and none is released twice.
+///
+/// # Safety
+///
+/// `activates` and `count` are exactly what one successful `MFTEnumEx` or
+/// `MFTEnum2` call returned, and are not used afterwards.
+unsafe fn take_activates(activates: *mut Option<IMFActivate>, count: u32) -> Vec<IMFActivate> {
+    if activates.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: the enumeration allocated `count` slots (caller's contract).
+    let slots = unsafe { std::slice::from_raw_parts_mut(activates, count as usize) };
+    let list = slots.iter_mut().filter_map(Option::take).collect();
+    // SAFETY: the array came from the enumeration's CoTaskMemAlloc; every
+    // slot is now empty.
+    unsafe { CoTaskMemFree(Some(activates as *const _)) };
+    list
+}
+
+fn describe(list: Vec<IMFActivate>) -> Vec<HardwareMft> {
+    list.into_iter()
+        .map(|activate| {
+            let name = friendly_name(&activate);
+            HardwareMft { activate, name }
+        })
+        .collect()
+}
+
+fn names(list: &[HardwareMft]) -> String {
+    if list.is_empty() {
+        return "none".to_owned();
+    }
+    list.iter()
+        .map(|m| m.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `MFT_FRIENDLY_NAME_Attribute`, quoted; `<unnamed MFT>` when absent.
+fn friendly_name(activate: &IMFActivate) -> String {
+    let mut len = 0u32;
+    // SAFETY: GetStringLength then GetString into a buffer one longer, for the
+    // terminating NUL, per IMFAttributes::GetString.
+    unsafe {
+        if activate
+            .GetStringLength(&MFT_FRIENDLY_NAME_Attribute)
+            .map(|l| len = l)
+            .is_err()
+        {
+            return "<unnamed MFT>".to_owned();
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        match activate.GetString(&MFT_FRIENDLY_NAME_Attribute, &mut buf, None) {
+            Ok(()) => format!("\"{}\"", String::from_utf16_lossy(&buf[..len as usize])),
+            Err(_) => "<unnamed MFT>".to_owned(),
+        }
+    }
+}
+
+/// Microsoft's software encoder for `subtype`: the first synchronous MFT, as
+/// before the hardware encoders were matched to the adapter.
+fn software_encoder(subtype: windows::core::GUID) -> Result<Option<IMFActivate>, Error> {
+    let output_info = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: subtype,
     };
-    // SAFETY: valid activate object.
-    let transform: IMFTransform = unsafe { activate.ActivateObject()? };
-    Ok(Some(transform))
+    let list = enumerate(
+        &output_info,
+        MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+    )?;
+    Ok(list.into_iter().next())
+}
+
+/// `IMFActivate::ShutdownObject`, logged when it fails: the encoder is being
+/// abandoned, so a failure here changes nothing but is worth a line.
+fn shutdown(activate: &IMFActivate) {
+    // SAFETY: valid activation object; shutting down an object that was never
+    // activated, or already shut down, is harmless.
+    if let Err(e) = unsafe { activate.ShutdownObject() } {
+        tracing::debug!("IMFActivate::ShutdownObject: {e}");
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        shutdown(&self.activate);
+    }
 }
 
 /// §5b zero-copy input: `MFCreateDXGIDeviceManager` + `ResetDevice(device)`.
