@@ -395,7 +395,9 @@ fn capture_loop(dir: &Path, shared: &Shared) {
                 drop(f);
                 if curtain && shared.want_curtain_snapshot.swap(false, Ordering::SeqCst) {
                     snap_no += 1;
-                    let path = dir.join("snapshots").join(format!("{snap_no:02}-curtain.bmp"));
+                    let path = dir
+                        .join("snapshots")
+                        .join(format!("{snap_no:02}-curtain.bmp"));
                     let saved =
                         LastFrame::update(&mut last_frame, d.device(), d.context(), &frame.texture)
                             .and_then(|()| {
