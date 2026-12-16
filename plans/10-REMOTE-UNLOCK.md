@@ -22,7 +22,7 @@ in §8 as device-only and is answered by the U3.0 spike or a phase checklist.
 | S | This plan + structure ([10a](10a-STRUCTURE-AND-FLOWS.md)), adversarial review folded in, Microsoft references read | **in progress**: plan and 10a written, review folded in (§7), Microsoft references read and folded in (§8, §9). Open: the owner's answers to D3, D7 and D8 (§5) |
 | U1 | The viewer is told what the host's screen is doing | **complete** (`b6053f0`; review fixes `61cc9b1`, `832fe60`; CI fixes `5b1021a`, `9ae8e4a`, `26b4207`, `fce6796`; reviewed independently in two rounds, the keyframe rule in a third; CI green on Windows, macOS and Linux at `fce6796`), **device-pending**: [checklists/UNLOCK-U1.md](checklists/UNLOCK-U1.md). Nothing of it has run on a Windows device; known gap: §10 F3. As built: §4 U1 |
 | U2 | Service: session events; a sign-in no longer waits out the launch delay | **complete** (`b7d4787`, review fixes `0c31f97`; reviewed independently; CI green on Windows, macOS and Linux at `7884dd6`), **device-pending**: [checklists/UNLOCK-U2.md](checklists/UNLOCK-U2.md). The Windows half has run in CI's tests only, never as a service on a device. As built: §4 U2 |
-| U3 | The agent: the lock screen of a signed-in user | **U3.0 spike in progress** (`native/spikes/unlock-probe`, `3788d53`; built in CI, `73dacfb`): run 1 on one PC answered items 4–7 and part of 2 and 3, not item 1 (§4 U3.0, Run 1); probe v2 for run 2 is built (`4ab6f01`), **device run 2 pending**: [checklists/UNLOCK-U3.0.md](checklists/UNLOCK-U3.0.md). Nothing of U3.1–U3.3 is built; they wait for the answers. As built: §4 U3.0 |
+| U3 | The agent: the lock screen of a signed-in user | **U3.0 spike in progress** (`native/spikes/unlock-probe`, `3788d53`; built in CI, `73dacfb`): runs 1 and 2 on one PC (§4 U3.0) answered items 3–7: SYSTEM captures `Winlogon` with a new device per desktop switch and its injected input reaches the password box ("password is incorrect" after Enter); the hardware encoder fails as SYSTEM there. **Open:** the definitive unlock (item 1), the display off (item 3), the hardware encoder as the user (item 2), the secure screen saver (item 8): [checklists/UNLOCK-U3.0.md](checklists/UNLOCK-U3.0.md). Nothing of U3.1–U3.3 is built; they wait for the answers. As built: §4 U3.0 |
 | U4 | Ctrl+Alt+Del and Lock | not started |
 | U5 | UAC prompts | not started |
 | S6 | Structure and review for the sign-in screen | not started |
@@ -450,6 +450,47 @@ agent that does nothing.
     which one brought frames back and after how long; counts lost, denied and other errors
     apart; marks a snapshot `-STALE` when no frame arrived since the switch; and adds
     `capture-test`, the same duplication and encoder run as the signed-in user.
+  - **Run 2** (2026-12-16, the same PC with probe v2; it has two 1920×1080 monitors on an NVIDIA
+    GeForce RTX 5060 and also an AMD integrated GPU; the account signs in with a password; the
+    probe captures the first monitor only). What it shows:
+    - Item 1: **a strong yes, not yet the definitive one.** On the second lock the test pressed
+      Space on the curtain, the password box came up, and the test moved the mouse, cleared the
+      box, typed the marker with `KEYEVENTF_UNICODE` (10 of 10 events inserted) and pressed
+      Enter. Windows answered **"The password is incorrect. Try again."** (snapshot
+      `lock2-5-after-enter`), so a SYSTEM process in the session reached the password box of
+      an up-to-date Windows 11 and submitted it. Not shown: that the typed characters themselves
+      went in. The snapshot meant to show the dots holds a frame from after Enter, and Windows
+      also gives that answer for an empty box. Typing with scan codes was not tried: on the
+      first lock the user signed in before the test started. The optional unlock with a
+      throwaway account (checklist) settles both.
+    - Item 3: **yes, with a new device on every desktop switch.** Duplication from SYSTEM showed
+      the password screen and a UAC prompt on `Winlogon`. After every desktop switch,
+      re-creating the duplication on the device in use failed (`E_INVALIDARG`, or "ok" and then
+      `DXGI_ERROR_ACCESS_LOST` on every frame), and a new device with a new duplication worked
+      at the first try: 15 of the 18 switches (the other 3 were followed by another switch
+      within 300 ms). Frames came back 880–930 ms after the switch, nearly all of it the three
+      same-device tries; a new device and duplication took about 20 ms. Two causes are mixed up
+      here, and the run cannot tell them apart: the thread moved to another desktop after the
+      device was created, and `capture::Duplicator::reinit` (`crates/capture/src/lib.rs:333`)
+      creates the new duplication while the old one is still alive (the assignment drops the
+      old one only after the new one is made). Either way, **U3.1's "one device across desktop
+      switches" does not hold** on this PC: the agent needs a new device, and with it a new
+      encoder, on each switch. Whether the shipped host is affected is not known: its thread
+      never changes desktop (the attach to `Winlogon` is refused), and no fault after unlock
+      has been reported. The display-off case was not exercised.
+    - Item 2: the hardware H.264 encoder failed with `E_FAIL` on every one of 34 creations as
+      SYSTEM, on `Default` and `Winlogon` alike; the software encoder encoded every frame with
+      no error on both. Not yet known whether the user gets hardware on this PC
+      (`capture-test`).
+    - Item 4: `SendInput` from a thread on the desktop without input fails with
+      `ERROR_ACCESS_DENIED` and inserts nothing, both from `Default` while `Winlogon` had input
+      and the other way round. From a thread on the input desktop it works on both: a Space on
+      the curtain (`Default`) brought up the password screen 51 ms later, and on `Winlogon` the
+      mouse moved (`GetCursorPos` 960, 540) and Enter submitted the box.
+    - Item 5: as in run 1, on all three locks and unlocks: the desktop switches to `Winlogon`
+      6–8 ms before `SESSION_LOCK` is delivered, and `SESSION_UNLOCK` is delivered 12–17 ms
+      before the desktop switches back.
+    - Items 6, 7: as in run 1. Item 8 (secure screen saver): not exercised.
 - U3.1 (no behaviour change) `capture::Duplicator` splits device creation from duplication; the
   `input` crate's keyboard hook moves behind a feature the agent does not enable; the handle leak
   in `InputDesktopFollower::follow` (`crates/elevation/src/desktop.rs:58`) is fixed.
