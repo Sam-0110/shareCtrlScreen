@@ -217,8 +217,8 @@ impl Engine {
   `Lost` (`host.rs:509-524`), the stream records `Blocked(NotSupported)` once, at the **second**
   refusal in a row (about 100 ms in), so a single transient refusal at open shows no card. A
   paused main stream does not acquire (`host.rs:869-874`).
-- **D8 in the loop.** If the answer is "view-only viewers do not see secure screens": while the
-  state is `Secure` and the session has no control, every stream's loop releases frames without
+- **D8 in the loop.** View-only viewers do not see secure screens (D8, owner, 2026-12-16): while
+  the state is `Secure` and the session has no control, every stream's loop releases frames without
   encoding and the main stream reports `blocked` with `why: "view-only"`. The permission is read
   each pass, so a live change takes effect at the next frame and forces a keyframe.
 - **Host driver** (`session/driver.rs`). `SecureAttention` and `LockSession` are handled next to
@@ -322,7 +322,8 @@ pub const VERSION: u32 = 1;
 pub const MAX_ATTACHMENTS: usize = 5;          // the main stream, three pop-outs (MAX_POPOUTS,
                                                // media/host.rs:252) and the new main capture
                                                // that a monitor switch opens before the old
-                                               // one closes (host.rs:706)
+                                               // one closes (the monitor switch in
+                                               // media/host.rs)
 
 // host → agent
 enum ToAgent {
@@ -966,7 +967,7 @@ not advertise `lock` (D9).
 - **Machine switch on.** As 5.1 and 5.2 with `kind: Prompt`: the prompt takes input, the wrapper
   moves to `Agent`, the controller answers, the desktop returns, the wrapper moves to
   `Local(dup)`.
-- **Machine switch off (the default recommended in D7), and every host before U5.** [A] answers
+- **Machine switch off (the default, D7), and every host before U5.** [A] answers
   `Refused { NotAllowed }`; the wrapper is `Blocked(NotAllowed)`; the viewer reads "the remote
   computer is showing a Windows security prompt; someone at the computer must answer it".
 - **A prompt that comes and goes inside one retry.** The follow is denied, [A] answers
@@ -1009,21 +1010,20 @@ A host has one session at a time (`crates/engine/src/sessions.rs:266`). Within i
   input aimed at a pop-out reaches [A] with that stream's `TargetRect` (`InputTarget`,
   `session/driver.rs:978-1003`).
 - **Monitor switch.** The new capture object is created while the old one is alive
-  (`media/host.rs:705-706`): a second attachment for the other output, then the old one is
-  dropped and detaches. When the new output is one a pop-out is showing, that would be a second
-  attachment for one output (`TooMany`): the engine closes the pop-out first (plan 10 §10 F5;
-  today it closes it only after, `media/host.rs:747`).
+  (`media/host.rs`, the monitor switch): a second attachment for the other output, then the old
+  one is dropped and detaches. When the new output is one a pop-out is showing, the engine
+  closes the pop-out and waits for its capture to end before opening its own (plan 10 §10 F5,
+  fixed), so the agent never sees two attachments for one output.
 - **While `blocked`.** No stream delivers; the viewer hides the main video and the pop-outs
   together (§3.3), so nobody clicks on a stale picture.
 
 ### 5.12 Control is revoked on the lock screen
 
 [H] The engine calls `release_all`. [W] sends an up for every key in the ledger by the current
-route (the agent). Input after that is dropped by the control gate before it reaches [W]. If D8
-says view-only viewers do not see secure screens, the next frame is withheld and [H] sends
-`hstate blocked view-only`. D8 also covers the curtain: it shows the locked session's wallpaper
-and clock, not a secure desktop, so by default it is shown as the normal desktop is; the owner
-decides (plan 10 §9).
+route (the agent). Input after that is dropped by the control gate before it reaches [W]. View-only
+viewers do not see secure screens (D8), so the next frame is withheld and [H] sends
+`hstate blocked view-only`. The curtain is not a secure screen and stays visible to them: it
+shows the locked session's wallpaper and clock, as the normal desktop shows more (D8).
 
 ### 5.13 Sign-out and fast user switching
 
@@ -1136,7 +1136,7 @@ accepted; all 18 are accepted. Three were blockers (1–3).
 | 11 | `attach` blocked a capture thread for up to 2 s | Async attach, `Source::Attaching`, `CaptureError::Pending` with a 20 ms retry (§3.1, §3.8, §4.1) |
 | 12 | §4.1 left edges unstated; `kind` came only from `Desktop`; moves and wheel had no rule; the agent's input queue was unbounded | §4.1 edges; `Attached.kind`; moves and wheel follow downs; a bounded agent input queue (256, §3.4) |
 | 13 | Four duplicating processes per session (`DXGI_ERROR_NOT_CURRENTLY_AVAILABLE`) had no answer | `Refusal::CaptureLimit`; the wrapper holds no local duplication while on `Agent` (§3.5) |
-| 14 | Whether a view-only viewer sees the curtain was not decided | Owner decision: D8 extended to the curtain (plan 10 §9) |
+| 14 | Whether a view-only viewer sees the curtain was not decided | D8 extended to the curtain; the owner decided it is shown (plan 10 §5) |
 | 15 | `SendSAS` aimed at the session by impersonating the pipe's client, which the agent opens at identification level; `--stop-service` could not end a process that grants SYSTEM only | `SetThreadToken` with a token whose session id is set (§3.6); SeDebugPrivilege for the stop commands, unverified until U3.2 (§3.7) |
 | 16 | The client checks were verified with the probe's flags, not production's | U3.2's checklist repeats the session check with production flags |
 | 17 | Wording: encode errors "end the media loop" (they only warn, `media/host.rs:990`); item 2 "answered" (for SYSTEM only); a leftover "to verify in U3.1"; no branch policy | §5.3 reworded (U3.3 counts encode errors and rebuilds); plan 10's progress row; the leftover removed (`input::Injector::key` already emits unrecorded ups); branch policy in plan 10 §4 |

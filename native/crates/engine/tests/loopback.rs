@@ -1694,6 +1694,96 @@ async fn popout_window_streams_a_second_monitor_with_its_own_input() {
     assert!(!s.cursor_control, "and gives the OS cursor back");
 }
 
+/// A monitor switch to the monitor a pop-out shows, on a host that allows one
+/// capture per output (Windows' rule for desktop duplication): the pop-out is
+/// closed and its capture released before the main stream opens its own, so
+/// the switch succeeds (plans/10 §10 F5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn switching_to_a_popped_out_monitor_closes_the_popout_first() {
+    let relay = start_relay().await;
+    let second = platform_api::DisplayInfo {
+        id: "mock-1".into(),
+        name: "Second".into(),
+        x: 640,
+        y: 0,
+        width: 800,
+        height: 600,
+        scale: 1.0,
+        primary: false,
+    };
+    let host = start_peer_with("popsw-host", &relay, |p| {
+        p.extra_displays.push(second.clone());
+        p.exclusive_outputs = true;
+    });
+    let viewer = start_peer("popsw-viewer", &relay);
+    let t = Duration::from_secs(15);
+    eventually("both registered", t, || {
+        host.engine.server_connected() && viewer.engine.server_connected()
+    })
+    .await;
+    viewer.open(&host.uuid);
+    eventually("main window presenting", t, || {
+        viewer.last_displays().is_some_and(|d| d.2)
+            && !viewer.platform.surface.state().presented.is_empty()
+    })
+    .await;
+
+    viewer.engine.popout_display(sid(&viewer), "mock-1".into());
+    eventually("pop-out announced", t, || {
+        *viewer.popouts.lock().unwrap() == vec![(1, "mock-1".to_string())]
+    })
+    .await;
+    let pop = platform_api::mock::MockSurface::new((800, 600));
+    assert!(viewer
+        .engine
+        .attach_popout(sid(&viewer), 1, pop.clone())
+        .is_some());
+    eventually("second monitor presented in the pop-out", t, || {
+        pop.state()
+            .presented
+            .iter()
+            .any(|p| (p.width, p.height) == (800, 600))
+    })
+    .await;
+
+    // The main window switches to the monitor the pop-out shows.
+    viewer.engine.select_display(sid(&viewer), "mock-1".into());
+    let both = vec!["mock-0".to_string(), "mock-1".to_string()];
+    eventually("viewer told the switch happened", t, || {
+        viewer.last_displays() == Some((both.clone(), "mock-1".into(), true))
+    })
+    .await;
+    eventually("the pop-out is closed on both sides", t, || {
+        viewer.popouts.lock().unwrap().is_empty() && host.popouts.lock().unwrap().is_empty()
+    })
+    .await;
+    eventually("second monitor presented in the main window", t, || {
+        viewer
+            .platform
+            .surface
+            .state()
+            .presented
+            .iter()
+            .any(|p| (p.width, p.height) == (800, 600))
+    })
+    .await;
+    assert!(
+        !host
+            .toasts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.contains("Could not switch monitors")),
+        "the switch must not collide with the pop-out's capture"
+    );
+
+    viewer.engine.end_all();
+    eventually("both idle", t, || {
+        host.engine.role() == Role::Idle && viewer.engine.role() == Role::Idle
+    })
+    .await;
+}
+
 /// The workspace store (plans/08 P1): each account sees only its own data, a
 /// signed-out account's data is unreachable and connecting is refused (I13),
 /// sign-up adopts the local workspace and "Add" merges it, and switching away

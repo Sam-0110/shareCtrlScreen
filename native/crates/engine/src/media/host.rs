@@ -19,6 +19,12 @@
 //!   source pacer.
 //! * `crate::tuning`: the pure [`encoder_target`](crate::tuning::encoder_target)
 //!   bitrate policy.
+//! * `IDXGIOutput1::DuplicateOutput` (Microsoft Learn): "A process can have
+//!   only one desktop duplication interface on a single desktop output", and
+//!   `E_INVALIDARG` when "the calling application is already duplicating this
+//!   desktop output". So a monitor switch to the monitor a pop-out shows closes
+//!   that pop-out and waits for its capture to end before opening its own
+//!   ([`HostStreams::take_showing`], plans/10 §10 F5).
 
 use super::av1 as media_av1;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -261,6 +267,10 @@ pub(crate) struct HostStreams {
     /// `1..=pop_slots`.
     pub pop_slots: u8,
     pub popouts: std::collections::BTreeMap<u8, HostPopout>,
+    /// The monitor the main stream is switching to, while the switch is under
+    /// way: no pop-out of it may start meanwhile, or the two captures of one
+    /// output would collide (F5).
+    pub switching_to: Option<String>,
 }
 
 /// A monitor streamed to a pop-out window.
@@ -269,24 +279,58 @@ pub(crate) struct HostPopout {
     pub stop: Arc<AtomicBool>,
     pub force_key: Arc<AtomicBool>,
     pub view_size: Arc<AtomicU64>,
+    /// Set once the stream's media loop has returned, and so has dropped its
+    /// capture.
+    pub ended: Arc<StreamEnded>,
+}
+
+/// How long a monitor switch waits for a closed pop-out's capture to end
+/// before it opens its own anyway. A pop-out stream notices its stop within
+/// one acquire or retry (at most 250 ms); this covers an encoder call or a
+/// device teardown in progress. A switch that still collides fails the way
+/// any failed switch does: the main window keeps its monitor and is told why.
+const POPOUT_END_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A one-way "this stream has ended" flag that can be waited on.
+#[derive(Default)]
+pub(crate) struct StreamEnded {
+    done: parking_lot::Mutex<bool>,
+    cv: parking_lot::Condvar,
+}
+
+impl StreamEnded {
+    /// Mark the stream ended and wake every waiter.
+    pub fn mark(&self) {
+        *self.done.lock() = true;
+        self.cv.notify_all();
+    }
+
+    /// Wait up to `timeout` for [`mark`](Self::mark). Returns whether it came.
+    pub fn wait(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut done = self.done.lock();
+        while !*done {
+            if self.cv.wait_until(&mut done, deadline).timed_out() {
+                return *done;
+            }
+        }
+        true
+    }
 }
 
 impl HostStreams {
-    /// Stop and forget the pop-out showing `id`, if any (e.g. the main window
-    /// switched to that monitor). Returns whether one was removed.
-    pub fn close_showing(&mut self, id: &str) -> bool {
+    /// Stop and forget the pop-out showing `id`, if any (the main window is
+    /// switching to that monitor). Returns its end flag, to wait on outside
+    /// the `host_streams` lock until its capture is gone.
+    pub fn take_showing(&mut self, id: &str) -> Option<Arc<StreamEnded>> {
         let slot = self
             .popouts
             .iter()
             .find(|(_, p)| p.id == id)
-            .map(|(s, _)| *s);
-        match slot.and_then(|s| self.popouts.remove(&s)) {
-            Some(p) => {
-                p.stop.store(true, Ordering::SeqCst);
-                true
-            }
-            None => false,
-        }
+            .map(|(s, _)| *s)?;
+        let p = self.popouts.remove(&slot)?;
+        p.stop.store(true, Ordering::SeqCst);
+        Some(p.ended)
     }
 
     /// Stop and forget every pop-out. Returns whether there were any.
@@ -383,10 +427,14 @@ pub(crate) fn start_popout(ctx: &HostCtx, id: &str) -> bool {
         tracing::warn!("host: pop-out of {id:?}: no such display");
         return false;
     }
-    let (slot, spec) = {
+    let (slot, spec, ended) = {
         let mut streams = ctx.shared.host_streams.lock();
         if streams.current == id || streams.popouts.values().any(|p| p.id == id) {
             tracing::info!("host: pop-out of {id:?}: already shown");
+            return false;
+        }
+        if streams.switching_to.as_deref() == Some(id) {
+            tracing::info!("host: pop-out of {id:?}: the main window is switching to it");
             return false;
         }
         let Some(slot) = streams.free_slot() else {
@@ -401,7 +449,9 @@ pub(crate) fn start_popout(ctx: &HostCtx, id: &str) -> bool {
             stop: Arc::new(AtomicBool::new(false)),
             force_key: Arc::new(AtomicBool::new(false)),
             view_size: Arc::default(),
+            ended: Arc::default(),
         };
+        let ended = popout.ended.clone();
         let spec = StreamSpec {
             slot,
             display: Some(id.to_string()),
@@ -411,7 +461,7 @@ pub(crate) fn start_popout(ctx: &HostCtx, id: &str) -> bool {
         };
         streams.popouts.insert(slot, popout);
         update_live(&ctx.shared, &streams);
-        (slot, spec)
+        (slot, spec, ended)
     };
     tracing::info!("host: streaming monitor {id:?} to pop-out window {slot}");
     let thread_ctx = ctx.clone();
@@ -419,7 +469,11 @@ pub(crate) fn start_popout(ctx: &HostCtx, id: &str) -> bool {
         .name(format!("sct-host-popout-{slot}"))
         .spawn(move || {
             let stream_stop = spec.stream_stop.clone();
-            if let Err(e) = host_media_loop(thread_ctx.clone(), spec) {
+            let result = host_media_loop(thread_ctx.clone(), spec);
+            // The loop has returned, so its capture is dropped: a monitor
+            // switch waiting to capture this output may go ahead (F5).
+            ended.mark();
+            if let Err(e) = result {
                 tracing::warn!("host pop-out stream {slot} ended: {e}");
                 thread_ctx.ui.send(crate::SessionEvent::Toast(format!(
                     "Could not show that monitor in a separate window: {e}"
@@ -702,6 +756,36 @@ pub(crate) fn host_media_loop(
                 }
                 Some(d) if d.id == current_display => {}
                 Some(d) => {
+                    // One capture per output (F5): a pop-out showing this
+                    // monitor is closed first, and its capture must be gone
+                    // before ours is opened. Windows refuses a second
+                    // duplication of an output in one process. The wait is
+                    // outside the `host_streams` lock, which the ending
+                    // pop-out thread takes. Closing first means a switch that
+                    // then fails has lost the pop-out too; the final
+                    // `announce` tells the viewer either way.
+                    let closed = {
+                        let mut streams = shared.host_streams.lock();
+                        streams.switching_to = Some(d.id.clone());
+                        let closed = streams.take_showing(&d.id);
+                        if closed.is_some() {
+                            update_live(shared, &streams);
+                        }
+                        closed
+                    };
+                    if let Some(ended) = closed {
+                        tracing::info!(
+                            "host: monitor switch to {:?}: closing its pop-out first",
+                            d.id
+                        );
+                        if !ended.wait(POPOUT_END_WAIT) {
+                            tracing::warn!(
+                                "host: monitor switch to {:?}: its pop-out has not ended \
+                                 after {POPOUT_END_WAIT:?}; trying anyway",
+                                d.id
+                            );
+                        }
+                    }
                     cap.release();
                     match platform.create_capture(Some(&d.id)) {
                         Ok(new_cap) => {
@@ -739,13 +823,9 @@ pub(crate) fn host_media_loop(
                                             | u64::from(encoder_size.1),
                                         Ordering::SeqCst,
                                     );
-                                    // The main window now shows this monitor:
-                                    // a pop-out of it would only duplicate it.
-                                    {
-                                        let mut streams = shared.host_streams.lock();
-                                        streams.current = d.id.clone();
-                                        streams.close_showing(&d.id);
-                                    }
+                                    // The main window now shows this monitor
+                                    // (any pop-out of it was closed above).
+                                    shared.host_streams.lock().current = d.id.clone();
                                     // A new picture: the viewer's decoder restarts
                                     // here (new SPS/PPS, maybe a new size).
                                     encoder.force_keyframe();
@@ -774,6 +854,9 @@ pub(crate) fn host_media_loop(
                             )));
                         }
                     }
+                    // Done, either way: on success `current` now refuses a
+                    // pop-out of this monitor by itself.
+                    shared.host_streams.lock().switching_to = None;
                 }
             }
             // Always answer, so a picker that optimistically showed the new
@@ -1064,12 +1147,60 @@ pub(crate) fn fit_within(want: (u32, u32), src: (u32, u32)) -> (u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_within, host_state_msg, pending_hstate, SessionScreen};
+    use super::{
+        fit_within, host_state_msg, pending_hstate, HostPopout, HostStreams, SessionScreen,
+        StreamEnded,
+    };
     use platform_api::{BlockReason, ScreenState, SecureKind};
     use protocol::{ControlMsg, HostScreen};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     fn wire(state: ScreenState) -> String {
         serde_json::to_string(&host_state_msg(state)).unwrap()
+    }
+
+    fn popout(id: &str) -> HostPopout {
+        HostPopout {
+            id: id.into(),
+            stop: Arc::new(AtomicBool::new(false)),
+            force_key: Arc::default(),
+            view_size: Arc::default(),
+            ended: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn take_showing_stops_and_removes_only_that_monitors_popout() {
+        let mut streams = HostStreams::default();
+        streams.popouts.insert(1, popout("a"));
+        streams.popouts.insert(2, popout("b"));
+        let b_stop = streams.popouts[&2].stop.clone();
+        let a_stop = streams.popouts[&1].stop.clone();
+        assert!(streams.take_showing("c").is_none());
+        let ended = streams.take_showing("b").expect("b is popped out");
+        assert!(b_stop.load(Ordering::SeqCst), "told to stop");
+        assert!(!a_stop.load(Ordering::SeqCst), "the other keeps running");
+        assert_eq!(streams.popouts.keys().copied().collect::<Vec<_>>(), [1]);
+        assert!(
+            !ended.wait(Duration::ZERO),
+            "not ended until its loop returns"
+        );
+    }
+
+    #[test]
+    fn stream_ended_wakes_a_waiter_and_times_out_without_a_mark() {
+        let ended = Arc::new(StreamEnded::default());
+        assert!(!ended.wait(Duration::from_millis(20)));
+        let marker = ended.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            marker.mark();
+        });
+        assert!(ended.wait(Duration::from_secs(5)));
+        assert!(ended.wait(Duration::ZERO), "stays marked");
+        t.join().expect("marker thread");
     }
 
     #[test]

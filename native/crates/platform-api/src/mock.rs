@@ -163,6 +163,22 @@ pub struct MockCapture {
     /// to check the release-on-every-path invariant).
     pub releases: u64,
     pub reinits: u64,
+    /// The output this capture holds while [`MockPlatform::exclusive_outputs`]
+    /// is on; released when the capture is dropped.
+    claim: Option<OutputClaim>,
+}
+
+/// One output held by a live capture (see [`MockPlatform::exclusive_outputs`]).
+/// Dropping it frees the output, as releasing a DXGI duplication does.
+struct OutputClaim {
+    held: Arc<Mutex<BTreeSet<String>>>,
+    id: String,
+}
+
+impl Drop for OutputClaim {
+    fn drop(&mut self) {
+        lock(&self.held).remove(&self.id);
+    }
 }
 
 impl MockCapture {
@@ -182,6 +198,7 @@ impl MockCapture {
             burst_next: 0,
             releases: 0,
             reinits: 0,
+            claim: None,
             cfg,
         };
         c.paint_background();
@@ -1112,6 +1129,14 @@ pub struct MockPlatform {
     /// Limits [`MockCaptureConfig::outage`] to captures of this display id
     /// (`"mock-0"` or one of `extra_displays`); `None`: every capture.
     pub outage_on: Option<String>,
+    /// One live capture per output, as Windows allows one desktop duplication
+    /// of an output per process ("A process can have only one desktop
+    /// duplication interface on a single desktop output", `DuplicateOutput`).
+    /// While a capture of an output is alive, `create_capture` for that output
+    /// fails with a backend error. Default: off (macOS and Linux allow several).
+    pub exclusive_outputs: bool,
+    /// The outputs live captures hold while `exclusive_outputs` is on.
+    held_outputs: Arc<Mutex<BTreeSet<String>>>,
     codecs: MockCodecFactory,
     secrets: Arc<MockSecretStore>,
 }
@@ -1142,6 +1167,8 @@ impl MockPlatform {
             extra_displays: Vec::new(),
             capture_refusals: AtomicU32::new(0),
             outage_on: None,
+            exclusive_outputs: false,
+            held_outputs: Arc::default(),
             codecs: MockCodecFactory,
             secrets: Arc::new(MockSecretStore),
         }
@@ -1219,7 +1246,20 @@ impl Platform for MockPlatform {
                 Err(now) => left = now,
             }
         }
-        Ok(Box::new(MockCapture::new(cfg)))
+        let mut cap = MockCapture::new(cfg);
+        if self.exclusive_outputs {
+            let id = display.unwrap_or("mock-0").to_string();
+            if !lock(&self.held_outputs).insert(id.clone()) {
+                return Err(CaptureError::Backend(format!(
+                    "mock: {id} is already being captured by this process"
+                )));
+            }
+            cap.claim = Some(OutputClaim {
+                held: self.held_outputs.clone(),
+                id,
+            });
+        }
+        Ok(Box::new(cap))
     }
     fn codecs(&self) -> &dyn CodecFactory {
         &self.codecs
@@ -1415,6 +1455,36 @@ mod tests {
         assert!(matches!(p.create_capture(None), Err(CaptureError::Lost)));
         assert!(p.create_capture(None).is_ok());
         assert!(p.create_capture(None).is_ok());
+    }
+
+    #[test]
+    fn exclusive_outputs_allow_one_live_capture_per_output() {
+        let mut p = MockPlatform::new(&std::env::temp_dir());
+        p.exclusive_outputs = true;
+        p.extra_displays.push(DisplayInfo {
+            id: "mock-1".into(),
+            name: "Second".into(),
+            x: 640,
+            y: 0,
+            width: 800,
+            height: 600,
+            scale: 1.0,
+            primary: false,
+        });
+        let first = p.create_capture(None).expect("first capture of mock-0");
+        assert!(matches!(
+            p.create_capture(Some("mock-0")),
+            Err(CaptureError::Backend(_))
+        ));
+        // Another output is free.
+        let other = p.create_capture(Some("mock-1")).expect("mock-1 is free");
+        drop(first);
+        assert!(p.create_capture(None).is_ok(), "dropping frees the output");
+        drop(other);
+        // Off (the default): any number.
+        let q = MockPlatform::new(&std::env::temp_dir());
+        let _a = q.create_capture(None).expect("first");
+        let _b = q.create_capture(None).expect("second");
     }
 
     #[test]
