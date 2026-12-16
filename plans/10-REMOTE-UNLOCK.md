@@ -507,7 +507,7 @@ agent that does nothing.
     (`crates/codec/src/encode.rs:620`) activates the first hardware encoder `MFTEnumEx` lists,
     with no regard to the adapter of the capture device; on a PC with two GPUs that can be the
     other GPU's encoder. This affects the shipped host on such PCs (it encodes in software)
-    and is outside plan 10: a separate fix. **Fix built** (FIXCOMMIT): the encoder asks
+    and is outside plan 10: a separate fix. **Fix built** (`e0f9274`): the encoder asks
     `MFTEnum2` for the hardware encoders of the capture device's own adapter
     (`MFT_ENUM_ADAPTER_LUID`), tries each in turn, falls back to every hardware encoder when
     that list is empty or the call fails (the old behaviour), then to the software encoder;
