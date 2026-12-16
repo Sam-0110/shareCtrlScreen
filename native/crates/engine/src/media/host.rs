@@ -44,6 +44,12 @@ use crate::tuning::{MAX_FPS, MAX_FPS_INTERVAL};
 /// resume.
 const PAUSED_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// How long the host loop waits before it re-creates a lost capture again,
+/// after a `reinit` that failed or one whose capture was lost again at once
+/// (plans/10 U3.1b): a lock screen is retried four times a second, never in a
+/// busy loop.
+const REINIT_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// What every host media thread of a session shares: the main stream's and
 /// each pop-out stream's (D14). The transport thread holds one too, to start
 /// pop-out streams.
@@ -709,6 +715,16 @@ pub(crate) fn host_media_loop(
     // unavailable — secure desktop/lock/switch), remember since when, so we log
     // the loss once and the recovery once rather than on every 250 ms retry.
     let mut capture_down_since: Option<std::time::Instant> = None;
+    // A `reinit` succeeded and no `acquire` has worked since (plans/10 U3.1b).
+    // A loss in this state means the re-created capture was lost again at once
+    // — on a device run, a duplication re-created while the lost one was held
+    // did that on every frame, about 1500 `reinit`s a second — so the next
+    // `reinit` waits [`REINIT_RETRY`] like a failed one: whatever the backend
+    // does, a lost screen never makes this loop spin.
+    let mut reinit_unproven = false;
+    // Since when the re-created capture keeps being lost at once: the loss and
+    // the recovery are logged once each, not on every retry.
+    let mut relost_since: Option<std::time::Instant> = None;
 
     // Keyframe rate limiting + attribution (see the emit site below). The first
     // keyframe must not be delayed, so start the clock a full gap in the past.
@@ -817,6 +833,9 @@ pub(crate) fn host_media_loop(
                                     applied_bitrate = cfg.bitrate_bps;
                                     rejected_size = None;
                                     capture_down_since = None;
+                                    // A new capture: nothing to prove yet.
+                                    reinit_unproven = false;
+                                    relost_since = None;
                                     #[cfg(feature = "test-hooks")]
                                     shared.encode_dims.store(
                                         (u64::from(encoder_size.0) << 32)
@@ -957,6 +976,17 @@ pub(crate) fn host_media_loop(
         }
         let acquired = cap.acquire(std::time::Duration::from_millis(16));
         acquired_since = true;
+        if acquired.is_ok() {
+            // A frame, or a capture that is live but idle: the last
+            // `reinit` really brought the screen back.
+            reinit_unproven = false;
+            if let Some(since) = relost_since.take() {
+                tracing::info!(
+                    "host: the re-created screen capture holds again after {:?}",
+                    since.elapsed()
+                );
+            }
+        }
         match acquired {
             Ok(Some(frame)) => {
                 // Cursor moves travel out-of-band on the cursor channel and never
@@ -1083,6 +1113,16 @@ pub(crate) fn host_media_loop(
             // and re-acquires the duplication; if that still fails (secure desktop
             // up), back off and keep trying until the desktop returns.
             Err(CaptureError::Lost) => {
+                if std::mem::take(&mut reinit_unproven) {
+                    if relost_since.is_none() {
+                        relost_since = Some(std::time::Instant::now());
+                        tracing::warn!(
+                            "host: the screen capture was lost again right after it was \
+                             re-created; retrying every {REINIT_RETRY:?}"
+                        );
+                    }
+                    std::thread::sleep(REINIT_RETRY);
+                }
                 let reinit = cap.reinit();
                 // At once, not after the back-off below: the viewer hears
                 // of a lock within one pass (plans/10 U1 acceptance: 2 s).
@@ -1098,9 +1138,10 @@ pub(crate) fn host_media_loop(
                              an encoder change."
                         );
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    std::thread::sleep(REINIT_RETRY);
                     continue;
                 }
+                reinit_unproven = true;
                 if let Some(since) = capture_down_since.take() {
                     tracing::info!(
                         "host: screen capture re-acquired after {:?} — fast DDA path restored \

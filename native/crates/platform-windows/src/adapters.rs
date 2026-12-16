@@ -26,7 +26,10 @@
 //!   <https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgioutput1-duplicateoutput>
 //! * `AcquireNextFrame` returns `DXGI_ERROR_ACCESS_LOST` on a desktop switch or
 //!   mode change:
-//!   <https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgioutputduplication-acquirenextframe>
+//!   <https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgioutputduplication-acquirenextframe>;
+//!   on the device runs of plans/10 §4 U3.0 a lock surfaced first as
+//!   `DXGI_ERROR_INVALID_CALL`, so every frame-request error is a loss here
+//!   ([`frame_err`], U3.1b)
 //! * `SendInput` is subject to UIPI and does not say when UIPI blocked it:
 //!   <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput>
 
@@ -44,6 +47,7 @@ use platform_api::{
     VideoEncoder, VideoInput, VideoSurface,
 };
 use protocol::InputMsg;
+use windows::core::HRESULT;
 use windows::Win32::Foundation::{E_ACCESSDENIED, HWND, POINT, RECT};
 
 use crate::gpu::{D3d11Device, D3d11Texture};
@@ -101,6 +105,34 @@ fn capture_err(e: capture::Error) -> CaptureError {
         capture::Error::NoOutput => CaptureError::NoOutput,
         capture::Error::Win(e) => CaptureError::Backend(e.to_string()),
     }
+}
+
+/// Map an error from a frame request ([`ScreenCapture::acquire`]). Unlike
+/// [`capture_err`] (creating a duplication), **every** failure of a frame
+/// request is a loss the host loop recovers from by `reinit` (plans/10 U3.1b):
+/// at a lock the first failing request returned `DXGI_ERROR_INVALID_CALL`, not
+/// `ACCESS_LOST` (§4 U3.0 runs 4 and 5), and mapping that to the terminal
+/// `Backend` ended the stream for the rest of the session. A device that is
+/// really broken is not hidden by this: its `reinit` fails, which the host loop
+/// reports and retries at its own pace. Only a vanished output stays
+/// `NoOutput`.
+fn frame_err(e: capture::Error) -> CaptureError {
+    match e {
+        capture::Error::NoOutput => CaptureError::NoOutput,
+        capture::Error::AccessLost | capture::Error::AccessDenied | capture::Error::Win(_) => {
+            CaptureError::Lost
+        }
+    }
+}
+
+/// Whether a frame-request error with this `HRESULT` should be logged: once per
+/// distinct code until a frame is delivered again ([`DdaCapture::frame_error`]),
+/// so a lock that fails every request is one line, not a thousand a second, and
+/// a different error during the same outage still shows.
+fn first_of_its_kind(last: &mut Option<HRESULT>, code: HRESULT) -> bool {
+    let first = *last != Some(code);
+    *last = Some(code);
+    first
 }
 
 /// DXGI pointer shape types (`DXGI_OUTDUPL_POINTER_SHAPE_TYPE`).
@@ -249,6 +281,10 @@ pub struct DdaCapture {
     /// the desktop may come back between a refused attach and a duplication
     /// that then succeeds.
     access: ScreenAccess,
+    /// The last frame-request error that was not a plain `ACCESS_LOST` /
+    /// `E_ACCESSDENIED`, logged once ([`first_of_its_kind`]); cleared by the
+    /// next delivered frame.
+    frame_error: Option<HRESULT>,
 }
 
 thread_local! {
@@ -316,6 +352,7 @@ impl DdaCapture {
             hotspot: Point::default(),
             desktop,
             access: ScreenAccess::default(),
+            frame_error: None,
         })
     }
 }
@@ -398,9 +435,22 @@ impl ScreenCapture for DdaCapture {
 
     fn acquire(&mut self, timeout: Duration) -> Result<Option<CapturedFrame<'_>>, CaptureError> {
         self.current = None;
-        let Some(f) = self.dup.acquire(timeout).map_err(capture_err)? else {
-            return Ok(None);
+        let f = match self.dup.acquire(timeout) {
+            Ok(Some(f)) => f,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                if let capture::Error::Win(w) = &e {
+                    if first_of_its_kind(&mut self.frame_error, w.code()) {
+                        tracing::warn!(
+                            "capture: a frame request failed ({w}); \
+                             re-creating the duplication (plans/10 U3.1b)"
+                        );
+                    }
+                }
+                return Err(frame_err(e));
+            }
         };
+        self.frame_error = None;
         let cursor = f.cursor.map(|c| {
             let shape = c.shape.and_then(|s| {
                 let i = s.info;
@@ -1147,6 +1197,43 @@ mod tests {
             capture_err(capture::Error::NoOutput),
             CaptureError::NoOutput
         ));
+    }
+
+    /// plans/10 U3.1b: every failed frame request is a loss the host loop
+    /// recovers from, `DXGI_ERROR_INVALID_CALL` (a lock, on the device runs)
+    /// included; only a vanished output is not.
+    #[test]
+    fn every_frame_request_error_is_a_loss_but_a_missing_output() {
+        use windows::Win32::Graphics::Dxgi::DXGI_ERROR_INVALID_CALL;
+        let win = |h| capture::Error::Win(windows::core::Error::from(h));
+        for e in [
+            capture::Error::AccessLost,
+            capture::Error::AccessDenied,
+            win(DXGI_ERROR_INVALID_CALL),
+            win(windows::Win32::Foundation::E_FAIL),
+        ] {
+            assert!(matches!(frame_err(e), CaptureError::Lost));
+        }
+        assert!(matches!(
+            frame_err(capture::Error::NoOutput),
+            CaptureError::NoOutput
+        ));
+    }
+
+    /// One log line per distinct frame-request error until a frame comes back.
+    #[test]
+    fn a_frame_error_is_logged_once_per_code() {
+        use windows::Win32::Graphics::Dxgi::DXGI_ERROR_INVALID_CALL;
+        let mut last = None;
+        assert!(first_of_its_kind(&mut last, DXGI_ERROR_INVALID_CALL));
+        assert!(!first_of_its_kind(&mut last, DXGI_ERROR_INVALID_CALL));
+        assert!(first_of_its_kind(
+            &mut last,
+            windows::Win32::Foundation::E_FAIL
+        ));
+        // A delivered frame clears it (`DdaCapture::acquire`).
+        last = None;
+        assert!(first_of_its_kind(&mut last, DXGI_ERROR_INVALID_CALL));
     }
 
     /// plans/10 U1 (10a §4.1): only a denied `OpenInputDesktop` is a secure

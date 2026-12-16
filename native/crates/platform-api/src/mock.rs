@@ -17,7 +17,7 @@
 use std::any::Any;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -76,6 +76,9 @@ pub struct MockCaptureConfig {
     /// (a busy cursor animating, or a pointer crossing several widgets within
     /// one round trip). The last one stays current. Default: none.
     pub cursor_burst: Vec<CursorShape>,
+    /// Every `reinit` of every capture made from this configuration (shared by
+    /// its clones, so a test can count across a stream's captures).
+    pub reinit_count: Arc<AtomicU64>,
 }
 
 impl Default for MockCaptureConfig {
@@ -89,6 +92,7 @@ impl Default for MockCaptureConfig {
             outage: None,
             cursor_shape: Some(mock_cursor_shape()),
             cursor_burst: Vec::new(),
+            reinit_count: Arc::default(),
         }
     }
 }
@@ -112,6 +116,12 @@ pub struct MockOutage {
     /// the first failed `reinit` until the one that succeeds; `None` is a
     /// loss that is not a refusal and stays [`ScreenState::Normal`].
     pub refused: Option<BlockReason>,
+    /// How many more times the screen is lost again right after a `reinit`
+    /// that succeeded: the first `acquire` after each of them reports
+    /// [`CaptureError::Lost`] (plans/10 U3.1b: a duplication re-created while
+    /// the lost one was still held came back and lost access at once). 0: the
+    /// first successful `reinit` ends the outage.
+    pub relost: u32,
 }
 
 /// The mock's pointer image: 6×10, hotspot (2, 3), straight alpha, an opaque
@@ -152,6 +162,12 @@ pub struct MockCapture {
     in_outage: bool,
     /// `reinit` calls that failed in this outage.
     outage_reinits: u32,
+    /// Successful `reinit`s still to be followed by a loss
+    /// ([`MockOutage::relost`]).
+    relost_left: u32,
+    /// The next `acquire` is lost: the last `reinit` "succeeded" into a
+    /// duplication that is already lost again.
+    relost_now: bool,
     /// What `screen_state` reports, by the real backends' rule.
     access: ScreenAccess,
     /// Whether the next frame reports the pointer image (first frame, and
@@ -193,6 +209,8 @@ impl MockCapture {
             outage_fired: false,
             in_outage: false,
             outage_reinits: 0,
+            relost_left: 0,
+            relost_now: false,
             access: ScreenAccess::default(),
             shape_due: true,
             burst_next: 0,
@@ -262,7 +280,11 @@ impl ScreenCapture for MockCapture {
             if self.seq == o.at && !self.outage_fired {
                 self.outage_fired = true;
                 self.in_outage = true;
+                self.relost_left = o.relost;
             }
+        }
+        if std::mem::take(&mut self.relost_now) {
+            return Err(CaptureError::Lost);
         }
         if self.in_outage {
             // An unreachable screen delivers nothing until a reinit succeeds;
@@ -347,6 +369,15 @@ impl ScreenCapture for MockCapture {
     fn reinit(&mut self) -> Result<(), CaptureError> {
         self.release();
         self.reinits += 1;
+        self.cfg.reinit_count.fetch_add(1, Ordering::SeqCst);
+        if self.relost_left > 0 && !self.in_outage {
+            // A re-creation that "succeeds" into a duplication that is lost
+            // again at once: reported as reached, as the real backends do.
+            self.relost_left -= 1;
+            self.relost_now = true;
+            self.access.reached();
+            return Ok(());
+        }
         if self.in_outage {
             let (allowed, refused) = self
                 .cfg
@@ -358,6 +389,12 @@ impl ScreenCapture for MockCapture {
                 return Err(CaptureError::Lost);
             }
             self.in_outage = false;
+            if self.relost_left > 0 {
+                self.relost_left -= 1;
+                self.relost_now = true;
+                self.access.reached();
+                return Ok(());
+            }
         }
         self.access.reached();
         self.paint_background();
@@ -1395,6 +1432,7 @@ mod tests {
                 at: 2,
                 failed_reinits: 3,
                 refused: Some(BlockReason::NotSupported),
+                relost: 0,
             }),
             ..Default::default()
         });
@@ -1437,6 +1475,7 @@ mod tests {
                 at: 0,
                 failed_reinits: u32::MAX,
                 refused: Some(BlockReason::NotSupported),
+                relost: 0,
             }),
             ..Default::default()
         });
@@ -1445,6 +1484,41 @@ mod tests {
             assert!(c.reinit().is_err());
         }
         assert_eq!(c.screen_state(), blocked);
+    }
+
+    /// `relost` (plans/10 U3.1b): each of that many successful `reinit`s is
+    /// followed by one more loss, then frames come back; every `reinit` is
+    /// counted in the shared counter.
+    #[test]
+    fn a_relost_outage_loses_again_after_each_of_its_successful_reinits() {
+        let cfg = MockCaptureConfig {
+            fps: 1000,
+            outage: Some(MockOutage {
+                at: 1,
+                failed_reinits: 1,
+                refused: None,
+                relost: 2,
+            }),
+            ..Default::default()
+        };
+        let count = cfg.reinit_count.clone();
+        let mut c = MockCapture::new(cfg);
+        assert!(c.acquire(Duration::from_millis(20)).unwrap().is_some());
+        assert!(c.acquire(Duration::from_millis(20)).is_err());
+        assert!(c.reinit().is_err(), "the outage's failed reinit");
+        for _ in 0..2 {
+            c.reinit().expect("re-created");
+            assert_eq!(c.screen_state(), ScreenState::Normal);
+            assert!(matches!(
+                c.acquire(Duration::from_millis(20)),
+                Err(CaptureError::Lost)
+            ));
+        }
+        c.reinit().expect("re-created for good");
+        assert!(c.acquire(Duration::from_millis(20)).unwrap().is_some());
+        assert!(c.acquire(Duration::from_millis(20)).unwrap().is_some());
+        assert_eq!(count.load(Ordering::SeqCst), 4);
+        assert_eq!(c.reinits, 4);
     }
 
     #[test]

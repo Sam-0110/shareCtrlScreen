@@ -6,8 +6,11 @@
 //! * capture: `elevation::InputDesktopFollower::follow` and
 //!   `capture::Duplicator` on adapter 0, output 0, created once; after an error,
 //!   `follow` then `Duplicator::reinit` on the same device, retried every 250 ms
-//!   while it fails (`DdaCapture::reinit` and the host loop,
-//!   `crates/platform-windows/src/adapters.rs`, `crates/engine/src/media/host.rs`);
+//!   while it fails or while the duplication it re-created is lost again at
+//!   once (`DdaCapture::reinit` and the host loop,
+//!   `crates/platform-windows/src/adapters.rs`, `crates/engine/src/media/host.rs`;
+//!   since U3.1b `reinit` releases the lost duplication first, so a build of this
+//!   commit or later measures the fixed host);
 //! * encode: one `codec::Encoder` on the duplication's device, built once, as the
 //!   host builds it once per capture object.
 //!
@@ -343,6 +346,9 @@ struct Outage {
     new_device: bool,
     /// Each distinct error the frame requests returned, with its count.
     errors: BTreeMap<String, u32>,
+    /// The last `reinit` succeeded and no frame request has worked since: the
+    /// next `reinit` waits 250 ms first, as the host loop does (U3.1b).
+    reinit_unproven: bool,
 }
 
 impl Outage {
@@ -510,6 +516,7 @@ fn capture_loop(dir: &Path, shared: &Shared, seconds: u32) {
                         last: String::new(),
                         new_device: false,
                         errors: BTreeMap::new(),
+                        reinit_unproven: false,
                     }
                 });
                 let text = one_line(&e);
@@ -531,8 +538,12 @@ fn capture_loop(dir: &Path, shared: &Shared, seconds: u32) {
                 } else {
                     o.reachable_since = None;
                 }
+                if std::mem::take(&mut o.reinit_unproven) {
+                    std::thread::sleep(RETRY);
+                }
                 o.reinits += 1;
                 let reinit = d.reinit();
+                o.reinit_unproven = reinit.is_ok();
                 let now = format!(
                     "follow: {}; reinit on the same device: {}",
                     match &follow {

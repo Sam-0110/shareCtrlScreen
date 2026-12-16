@@ -2622,6 +2622,7 @@ async fn a_locked_host_screen_is_explained_and_comes_back_by_itself() {
             // ~1.5 s of a lock screen at the loop's 250 ms retry.
             failed_reinits: 6,
             refused: Some(platform_api::BlockReason::NotSupported),
+            relost: 0,
         });
     });
     let viewer = start_peer("lock-viewer", &relay);
@@ -2669,6 +2670,68 @@ async fn a_locked_host_screen_is_explained_and_comes_back_by_itself() {
         host_screens(&host).is_empty(),
         "the host's own UI is not told"
     );
+}
+
+/// plans/10 U3.1b (c): a capture that is re-created but lost again at once
+/// (on a device run, about 1500 times a second across a lock) is re-created
+/// at the loop's retry pace, never in a busy loop, and the picture comes back
+/// when a re-creation holds. Every re-creation succeeded, so this is not a
+/// screen the host cannot show: the viewer is never told it is blocked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_capture_lost_again_after_each_reinit_is_retried_at_the_loops_pace() {
+    const LOSS_AT: u64 = 20;
+    const RELOST: u32 = 8;
+    let relay = start_relay().await;
+    let mut reinits = None;
+    let host = start_peer_with("relost-host", &relay, |p| {
+        p.capture.outage = Some(platform_api::mock::MockOutage {
+            at: LOSS_AT,
+            failed_reinits: 0,
+            refused: None,
+            relost: RELOST,
+        });
+        reinits = Some(p.capture.reinit_count.clone());
+    });
+    let reinits = reinits.expect("the mock was configured");
+    let viewer = start_peer("relost-viewer", &relay);
+    let t = Duration::from_secs(15);
+    eventually("both registered", t, || {
+        host.engine.server_connected() && viewer.engine.server_connected()
+    })
+    .await;
+    viewer.open(&host.uuid);
+    let surface = viewer.platform.surface.clone();
+    eventually("the first re-creation", t, || {
+        reinits.load(std::sync::atomic::Ordering::SeqCst) >= 1
+    })
+    .await;
+    let first = Instant::now();
+    let before = surface.state().presented.len();
+    eventually("the re-creation that holds", t, || {
+        reinits.load(std::sync::atomic::Ordering::SeqCst) > u64::from(RELOST)
+    })
+    .await;
+    let took = first.elapsed();
+    // Each of the RELOST losses after a successful re-creation waits the
+    // loop's 250 ms before the next one; a loop that re-created at once
+    // would be done in RELOST frame intervals (about 270 ms at 30 fps).
+    assert!(
+        took >= Duration::from_millis(1900),
+        "{RELOST} re-creations lost at once took only {took:?}: the loop spun"
+    );
+    eventually("the picture is back", t, || {
+        let s = surface.state();
+        s.presented[before..]
+            .iter()
+            .any(|p| p.stamp.is_some_and(|n| n >= LOSS_AT))
+    })
+    .await;
+    assert_eq!(
+        reinits.load(std::sync::atomic::Ordering::SeqCst),
+        u64::from(RELOST) + 1,
+        "no re-creation after the one that held"
+    );
+    assert_eq!(host_screens(&viewer), [NORMAL]);
 }
 
 /// plans/10 U1, flow 10a §5.3 without the agent: connecting to a host that
@@ -2737,6 +2800,7 @@ async fn video_from_before_the_lock_that_arrives_after_it_is_not_shown() {
             at: LOCK_AT,
             failed_reinits: 4,
             refused: Some(platform_api::BlockReason::NotSupported),
+            relost: 0,
         });
     });
     let viewer = start_peer("late-viewer", &relay);
@@ -2788,6 +2852,7 @@ async fn a_frame_from_before_the_lock_is_never_shown_again() {
             at: LOCK_AT,
             failed_reinits: 4,
             refused: Some(platform_api::BlockReason::NotSupported),
+            relost: 0,
         });
     });
     let viewer = start_peer("still-viewer", &relay);
@@ -2848,6 +2913,7 @@ async fn a_popout_speaks_for_the_host_while_the_main_stream_is_paused() {
             at: 90,
             failed_reinits: 6,
             refused: Some(platform_api::BlockReason::NotSupported),
+            relost: 0,
         });
     });
     let viewer = start_peer("paused-viewer", &relay);

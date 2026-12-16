@@ -9,6 +9,19 @@
 //! `ID3D11Multithread::SetMultithreadProtected(TRUE)` and **shared with encode**
 //! (§5c). Re-init on `DXGI_ERROR_ACCESS_LOST`.
 //!
+//! ## Losing and re-creating the duplication (plans/10 U3.1b)
+//!
+//! [`Duplicator::reinit`] **releases the lost duplication before it creates the
+//! new one**, on the same device, as Microsoft asks after `ACCESS_LOST`. Created
+//! the other way round (the order before U3.1b), the new duplication "succeeded"
+//! and then lost access on every frame, on the device runs of plans/10 §4 U3.0
+//! (runs 4 and 5: about 1500 `reinit`s a second, no frame, across a lock); released
+//! first, it delivered a frame at once. And a desktop switch does not always
+//! surface as `ACCESS_LOST`: at a lock the first failing call returned
+//! `DXGI_ERROR_INVALID_CALL`. Every error from a frame request is therefore
+//! returned classified by [`frame_error`], so the caller can tell a lost or denied
+//! duplication from the rest, and treat the rest as a loss too.
+//!
 //! WGC fallback (RDP / per-window / headless) is a documented secondary backend
 //! (§5a "Gotchas"); this module implements the DDA primary path.
 //!
@@ -41,6 +54,14 @@
 //!   <https://learn.microsoft.com/windows/win32/winstation/desktops>,
 //!   <https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-openinputdesktop>,
 //!   <https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setthreaddesktop>
+//! * `IDXGIOutputDuplication::AcquireNextFrame`: after `DXGI_ERROR_ACCESS_LOST`
+//!   "the application must release the IDXGIOutputDuplication interface and
+//!   create a new IDXGIOutputDuplication for the new content"; also lists
+//!   `DXGI_ERROR_INVALID_CALL` and `E_ACCESSDENIED`:
+//!   <https://learn.microsoft.com/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgioutputduplication-acquirenextframe>
+//! * `GetFrameDirtyRects` / `GetFrameMoveRects` / `GetFramePointerShape` return
+//!   `DXGI_ERROR_ACCESS_LOST` when the desktop switches, like `AcquireNextFrame`:
+//!   <https://learn.microsoft.com/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgioutputduplication-getframedirtyrects>
 //! * WebRTC's DXGI capturer calls `SetThreadDesktop(OpenInputDesktop())` on its
 //!   capture thread for the same reason (`modules/desktop_capture/win`).
 
@@ -125,7 +146,12 @@ pub struct Frame {
 pub struct Duplicator {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    dupl: IDXGIOutputDuplication,
+    /// `None` between releasing a lost duplication and creating its successor
+    /// (a `reinit` whose re-creation failed): every request reports
+    /// [`Error::AccessLost`] until a `reinit` succeeds.
+    dupl: Option<IDXGIOutputDuplication>,
+    /// The duplicated output's size, read when the duplication was created.
+    size: (u32, u32),
     output_index: u32,
     adapter_index: u32,
     holding_frame: bool,
@@ -144,7 +170,8 @@ impl Duplicator {
         Ok(Self {
             device,
             context,
-            dupl,
+            size: size_of(&dupl),
+            dupl: Some(dupl),
             output_index,
             adapter_index,
             holding_frame: false,
@@ -160,9 +187,7 @@ impl Duplicator {
     /// encoder's size), which silently softens the whole picture — and on a
     /// non-16:9 monitor distorts it too.
     pub fn dimensions(&self) -> (u32, u32) {
-        // SAFETY: valid duplication; GetDesc just returns the descriptor.
-        let desc: DXGI_OUTDUPL_DESC = unsafe { self.dupl.GetDesc() };
-        (desc.ModeDesc.Width, desc.ModeDesc.Height)
+        self.size
     }
 
     /// The D3D11 device — shared with the encoder (§5c: one device for capture
@@ -186,22 +211,20 @@ impl Duplicator {
         let mut resource: Option<IDXGIResource> = None;
         let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
 
+        let dupl = self.dupl.as_ref().ok_or(Error::AccessLost)?;
         // SAFETY: valid duplication; out params initialized above.
-        let hr = unsafe {
-            self.dupl
-                .AcquireNextFrame(timeout_ms, &mut info, &mut resource)
-        };
+        let hr = unsafe { dupl.AcquireNextFrame(timeout_ms, &mut info, &mut resource) };
         if let Err(e) = hr {
-            return match e.code() {
-                c if c == DXGI_ERROR_WAIT_TIMEOUT => Ok(None),
-                c if c == DXGI_ERROR_ACCESS_LOST => Err(Error::AccessLost),
-                c if c == E_ACCESSDENIED => Err(Error::AccessDenied),
-                _ => Err(Error::Win(e)),
-            };
+            if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
+                return Ok(None);
+            }
+            return Err(frame_error(e));
         }
         self.holding_frame = true;
-        let resource = resource.ok_or(Error::NoOutput)?;
-        let texture: ID3D11Texture2D = resource.cast()?;
+        // A frame without a resource is not documented; it cannot be shown,
+        // so it is a loss like any other failed request (U3.1b).
+        let resource = resource.ok_or(Error::AccessLost)?;
+        let texture: ID3D11Texture2D = resource.cast().map_err(frame_error)?;
 
         let pointer_only = info.LastPresentTime == 0;
         let (move_rects, dirty_rects) = if pointer_only {
@@ -230,6 +253,7 @@ impl Duplicator {
         if info.TotalMetadataBufferSize == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
+        let dupl = self.dupl.as_ref().ok_or(Error::AccessLost)?;
         self.meta_buf
             .resize(info.TotalMetadataBufferSize as usize, 0);
 
@@ -237,11 +261,12 @@ impl Duplicator {
         let mut used: u32 = 0;
         // SAFETY: buffer sized to TotalMetadataBufferSize.
         unsafe {
-            self.dupl.GetFrameMoveRects(
+            dupl.GetFrameMoveRects(
                 self.meta_buf.len() as u32,
                 self.meta_buf.as_mut_ptr() as *mut DXGI_OUTDUPL_MOVE_RECT,
                 &mut used,
-            )?;
+            )
+            .map_err(frame_error)?;
         }
         let move_count = used as usize / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
         let moves = unsafe {
@@ -260,11 +285,12 @@ impl Duplicator {
         // Dirty rects into the remainder of the buffer.
         let mut dirty_used: u32 = 0;
         unsafe {
-            self.dupl.GetFrameDirtyRects(
+            dupl.GetFrameDirtyRects(
                 self.meta_buf.len() as u32,
                 self.meta_buf.as_mut_ptr() as *mut RECT,
                 &mut dirty_used,
-            )?;
+            )
+            .map_err(frame_error)?;
         }
         let dirty_count = dirty_used as usize / std::mem::size_of::<RECT>();
         let dirties = unsafe {
@@ -290,17 +316,19 @@ impl Duplicator {
         self.last_cursor_pos = pos.Position;
 
         let shape = if info.PointerShapeBufferSize != 0 {
+            let dupl = self.dupl.as_ref().ok_or(Error::AccessLost)?;
             let mut buf = vec![0u8; info.PointerShapeBufferSize as usize];
             let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
             let mut required: u32 = 0;
             // SAFETY: buf sized to PointerShapeBufferSize.
             unsafe {
-                self.dupl.GetFramePointerShape(
+                dupl.GetFramePointerShape(
                     buf.len() as u32,
                     buf.as_mut_ptr() as *mut _,
                     &mut required,
                     &mut shape_info,
-                )?;
+                )
+                .map_err(frame_error)?;
             }
             Some(CursorShape {
                 info: shape_info,
@@ -320,17 +348,29 @@ impl Duplicator {
     /// Release the currently-held frame promptly (§5a). Safe to call twice.
     pub fn release(&mut self) {
         if self.holding_frame {
-            // SAFETY: matched with a successful AcquireNextFrame.
-            let _ = unsafe { self.dupl.ReleaseFrame() };
+            if let Some(dupl) = &self.dupl {
+                // SAFETY: matched with a successful AcquireNextFrame on this
+                // duplication (the flag is cleared whenever it is replaced).
+                let _ = unsafe { dupl.ReleaseFrame() };
+            }
             self.holding_frame = false;
         }
     }
 
-    /// Re-establish duplication after `DXGI_ERROR_ACCESS_LOST` (UAC/lock/mode
-    /// change/DWM toggle/TDR) — §5a. Reuses the existing device.
+    /// Re-establish duplication after a lost one (UAC / lock / mode change /
+    /// DWM toggle / TDR) — §5a. Reuses the existing device. The lost
+    /// duplication is released **first**: Microsoft's rule after `ACCESS_LOST`,
+    /// and the order that brings frames back on the same device (see the module
+    /// docs). If the new one cannot be created, none is held, every request
+    /// reports [`Error::AccessLost`], and the next `reinit` tries again.
     pub fn reinit(&mut self) -> Result<(), Error> {
         self.release();
-        self.dupl = duplicate_output(&self.device, self.adapter_index, self.output_index)?;
+        // Dropping the interface is its final Release: the output is no
+        // longer duplicated by this process when `duplicate_output` runs.
+        self.dupl = None;
+        let dupl = duplicate_output(&self.device, self.adapter_index, self.output_index)?;
+        self.size = size_of(&dupl);
+        self.dupl = Some(dupl);
         Ok(())
     }
 }
@@ -338,6 +378,45 @@ impl Duplicator {
 impl Drop for Duplicator {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// The duplicated output's size, from the duplication's own description.
+fn size_of(dupl: &IDXGIOutputDuplication) -> (u32, u32) {
+    // SAFETY: a valid duplication; GetDesc only returns the descriptor.
+    let desc: DXGI_OUTDUPL_DESC = unsafe { dupl.GetDesc() };
+    (desc.ModeDesc.Width, desc.ModeDesc.Height)
+}
+
+/// Classify an error from a frame request (`AcquireNextFrame`, a texture cast or
+/// a metadata call after it). `ACCESS_LOST` and `E_ACCESSDENIED` keep their own
+/// kinds; anything else is returned as [`Error::Win`] with its code, which the
+/// caller treats as a loss too (U3.1b: a lock surfaced as
+/// `DXGI_ERROR_INVALID_CALL`, and ending the stream on it left the viewer
+/// without a picture for the rest of the session).
+fn frame_error(e: windows::core::Error) -> Error {
+    match kind_of(e.code()) {
+        FrameErrorKind::Lost => Error::AccessLost,
+        FrameErrorKind::Denied => Error::AccessDenied,
+        FrameErrorKind::Other => Error::Win(e),
+    }
+}
+
+/// What a frame request's `HRESULT` means to the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameErrorKind {
+    Lost,
+    Denied,
+    Other,
+}
+
+fn kind_of(code: windows::core::HRESULT) -> FrameErrorKind {
+    if code == DXGI_ERROR_ACCESS_LOST {
+        FrameErrorKind::Lost
+    } else if code == E_ACCESSDENIED {
+        FrameErrorKind::Denied
+    } else {
+        FrameErrorKind::Other
     }
 }
 
@@ -418,5 +497,32 @@ fn duplicate_output(
             Err(e) if e.code() == E_ACCESSDENIED => Err(Error::AccessDenied),
             Err(e) => Err(Error::Win(e)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{frame_error, kind_of, Error, FrameErrorKind};
+    use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL};
+    use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL};
+
+    #[test]
+    fn frame_errors_keep_lost_and_denied_and_report_the_rest_with_their_code() {
+        assert_eq!(kind_of(DXGI_ERROR_ACCESS_LOST), FrameErrorKind::Lost);
+        assert_eq!(kind_of(E_ACCESSDENIED), FrameErrorKind::Denied);
+        assert_eq!(kind_of(DXGI_ERROR_INVALID_CALL), FrameErrorKind::Other);
+        assert!(matches!(
+            frame_error(DXGI_ERROR_ACCESS_LOST.into()),
+            Error::AccessLost
+        ));
+        assert!(matches!(
+            frame_error(E_ACCESSDENIED.into()),
+            Error::AccessDenied
+        ));
+        match frame_error(DXGI_ERROR_INVALID_CALL.into()) {
+            Error::Win(e) => assert_eq!(e.code(), DXGI_ERROR_INVALID_CALL),
+            other => panic!("INVALID_CALL classified as {other:?}"),
+        }
+        assert!(matches!(frame_error(E_FAIL.into()), Error::Win(_)));
     }
 }
