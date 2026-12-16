@@ -1,0 +1,52 @@
+name: Build unlock-probe (U3.0 spike)
+
+# Builds the device spike of plans/10-REMOTE-UNLOCK.md §4 U3.0
+# (native/spikes/unlock-probe) on Windows and uploads unlock-probe.exe as a run
+# artifact, so a tester without a Rust toolchain can run
+# plans/checklists/UNLOCK-U3.0.md. The spike is not a workspace member, so
+# native-ci.yml never builds it.
+#
+# Runs on every push that touches the spike, and by hand (Actions → "Build
+# unlock-probe (U3.0 spike)" → Run workflow). The exe is on the run's page under
+# "Artifacts".
+on:
+  push:
+    paths:
+      - "native/spikes/unlock-probe/**"
+      - "native/crates/capture/**"
+      - "native/crates/codec/**"
+      - ".github/workflows/unlock-probe.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # MUST be Windows: the probe links DXGI, Media Foundation and the SCM.
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: native/spikes/unlock-probe
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: native/spikes/unlock-probe
+
+      - name: Clippy
+        run: cargo clippy --locked -- -D warnings
+
+      - name: Build
+        run: cargo build --locked --release
+
+      - name: Upload unlock-probe.exe
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unlock-probe
+          path: native/spikes/unlock-probe/target/release/unlock-probe.exe
+          if-no-files-found: error
+          retention-days: 30

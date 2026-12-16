@@ -43,13 +43,15 @@ before you send the folder** and delete any that show something private.
   Not over Remote Desktop: the probe follows the **console** session.
 * An account with a **password**. If your account signs in with a **PIN**, run the steps once
   with the PIN and note it (the PIN box and the password box are different controls).
-* Build on the dev machine, from `native\spikes\unlock-probe`:
+* Get `unlock-probe.exe`: either download it from the latest run of the **Build unlock-probe
+  (U3.0 spike)** workflow on GitHub (Actions → the run → Artifacts → `unlock-probe`, a zip with
+  the exe inside), or build it on a dev machine, from `native\spikes\unlock-probe`:
 
   ```bash
   cargo build --release
   ```
 
-  This produces `target\release\unlock-probe.exe`. Copy it to the test PC into a folder **only
+  This produces `target\release\unlock-probe.exe`. Either way, copy it to the test PC into a folder **only
   administrators can write**, for example `C:\Program Files\unlock-probe\`. The temporary service
   runs that file as SYSTEM, so a folder that any user can write would let any user swap it.
 * Two consoles on the test PC: one **"Run as administrator"** and one normal.
