@@ -27,6 +27,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "elevation"
+version = "2.3.4"
+dependencies = [
+ "thiserror",
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -218,6 +227,7 @@ version = "0.0.0"
 dependencies = [
  "capture",
  "codec",
+ "elevation",
  "static_vcruntime",
  "tracing",
  "tracing-subscriber",

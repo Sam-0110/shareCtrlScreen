@@ -22,7 +22,7 @@ in §8 as device-only and is answered by the U3.0 spike or a phase checklist.
 | S | This plan + structure ([10a](10a-STRUCTURE-AND-FLOWS.md)), adversarial review folded in, Microsoft references read | **in progress**: plan and 10a written, review folded in (§7), Microsoft references read and folded in (§8, §9); 10a revised after U3.0 and its second adversarial review (2026-12-16, 18 findings) folded in (10a §9); D3, D7 and D8 answered by the owner (2026-12-16, §5). Open: the owner's answers to follow-ups F1, F3 and F4 (§10), and S6's own decisions (D4, D6) |
 | U1 | The viewer is told what the host's screen is doing | **complete** (`b6053f0`; review fixes `61cc9b1`, `832fe60`; CI fixes `5b1021a`, `9ae8e4a`, `26b4207`, `fce6796`; reviewed independently in two rounds, the keyframe rule in a third; CI green on Windows, macOS and Linux at `fce6796`), **device-pending**: [checklists/UNLOCK-U1.md](checklists/UNLOCK-U1.md). Nothing of it has run on a Windows device; known gap: §10 F3. As built: §4 U1 |
 | U2 | Service: session events; a sign-in no longer waits out the launch delay | **complete** (`b7d4787`, review fixes `0c31f97`; reviewed independently; CI green on Windows, macOS and Linux at `7884dd6`), **device-pending**: [checklists/UNLOCK-U2.md](checklists/UNLOCK-U2.md). The Windows half has run in CI's tests only, never as a service on a device. As built: §4 U2 |
-| U3 | The agent: the lock screen of a signed-in user | **U3.0 spike in progress** (`native/spikes/unlock-probe`, `3788d53`; built in CI, `73dacfb`): runs 1–3 on one PC (§4 U3.0): **a SYSTEM process in the session unlocked the PC by typing the password** (item 1, yes); SYSTEM captures `Winlogon` with a new device per desktop switch; items 4–7 answered, item 2 answered for a SYSTEM process (the host's own encoder on a locked machine is checked in U3's checklist); the hardware encoder's failure on this PC was a bug of ours, fixed (`e0f9274`). **Open:** the display off (item 3) and the secure screen saver (item 8). 10a is revised for the findings (curtain on `Default`, settle window, a device per desktop, refused input, the pipe's session check), and its adversarial review (18 findings, 3 blockers, all accepted) is folded in (10a §9); U3.0 items 9 and 10 (the shipped host on the curtain and after a lock) are open and need only the host's `app.log`: [checklists/UNLOCK-U3.0.md](checklists/UNLOCK-U3.0.md). Nothing of U3.1–U3.3 is built; they wait for the answers. As built: §4 U3.0 |
+| U3 | The agent: the lock screen of a signed-in user | **U3.0 spike in progress** (`native/spikes/unlock-probe`, `3788d53`; built in CI, `73dacfb`): runs 1–3 on one PC (§4 U3.0): **a SYSTEM process in the session unlocked the PC by typing the password** (item 1, yes); SYSTEM captures `Winlogon` with a new device per desktop switch; items 4–7 answered, item 2 answered for a SYSTEM process (the host's own encoder on a locked machine is checked in U3's checklist); the hardware encoder's failure on this PC was a bug of ours, fixed (`e0f9274`). **Open:** the display off (item 3) and the secure screen saver (item 8). 10a is revised for the findings (curtain on `Default`, settle window, a device per desktop, refused input, the pipe's session check), and its adversarial review (18 findings, 3 blockers, all accepted) is folded in (10a §9); U3.0 items 9 and 10 (the shipped host on the curtain and after a lock) are open; `unlock-probe host-test` answers them on one PC with no viewer: [checklists/UNLOCK-U3.0.md](checklists/UNLOCK-U3.0.md). Nothing of U3.1–U3.3 is built; they wait for the answers. As built: §4 U3.0 |
 | U4 | Ctrl+Alt+Del and Lock | not started |
 | U5 | UAC prompts | not started |
 | S6 | Structure and review for the sign-in screen | not started |
@@ -393,8 +393,14 @@ agent that does nothing.
   10. *(added after run 2)* Does the shipped host get frames back after a lock and unlock, on
      the device it already has? Its `reinit` duplicates again while still holding the lost
      duplication (`crates/capture/src/lib.rs:333`), against Microsoft's rule, and on the probe
-     the same pattern never recovered. Items 9 and 10 need no probe: the host's `app.log` while
-     a viewer is connected across a lock, the curtain and an unlock answers both.
+     the same pattern never recovered. The host's `app.log` while a viewer is connected across a
+     lock, the curtain and an unlock answers both; for a PC with no second computer to view from,
+     `unlock-probe host-test` (added 2026-12-16) answers both as the user with the shipped
+     `capture`, `elevation` and `codec` code: the host's follow, `Duplicator::reinit` and 250 ms
+     retry across a lock, 10a §4.1's new-device fallback if the old device stays stuck, frames
+     and a snapshot on the curtain, and a mouse move then Space injected on the curtain. It
+     cannot show input with UIAccess (the service's host): a refusal there is not a "no" for
+     that host.
   - **As built** (device runs: [checklists/UNLOCK-U3.0.md](checklists/UNLOCK-U3.0.md)):
     `native/spikes/unlock-probe`, a standalone crate outside the workspace that uses the shipped
     `capture` and `codec` crates unchanged. `unlock-probe run` (administrator) installs a
@@ -562,7 +568,8 @@ agent that does nothing.
 - U3.3 The agent's capture and input **while the session is locked**, with the settle window,
   a device per desktop and refused input handled (10a §3.5, K22–K24); the wrapper and the
   forwarding injector; the held-key ledger; `hstate secure`; the setting.
-- **Gates.** U3.0 items 9 and 10 (the shipped host's `app.log` across a lock) are answered
+- **Gates.** U3.0 items 9 and 10 (`unlock-probe host-test`, or the shipped host's `app.log`
+  across a lock) are answered
   before U3.1b and U3.3 are built; item 8 (the secure screen saver) before U3.3, with its row of
   10a §3.5. U3.1 and U3.2 do not wait.
 - **Branches.** U3.1, U3.1b and U3.1c change nothing a user sees except U3.1b's fix, so each

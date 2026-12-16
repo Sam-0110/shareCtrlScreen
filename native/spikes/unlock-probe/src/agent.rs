@@ -54,7 +54,7 @@ use crate::win::{
 use crate::{gpu, pipe};
 
 /// Set-1 scan codes for Space, Enter and Backspace.
-const SC_SPACE: u16 = 0x39;
+pub(crate) const SC_SPACE: u16 = 0x39;
 const SC_ENTER: u16 = 0x1C;
 const SC_BACKSPACE: u16 = 0x0E;
 
@@ -430,7 +430,7 @@ fn scancode(b: u8) -> Option<u16> {
     }
 }
 
-fn key(scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+pub(crate) fn key(scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -482,7 +482,7 @@ fn send_mouse_centre() -> String {
 }
 
 /// One SendInput call per event, so a partial refusal shows where it started.
-fn send(inputs: &[INPUT]) -> String {
+pub(crate) fn send(inputs: &[INPUT]) -> String {
     let mut inserted = 0;
     let mut first_error = None;
     for i in inputs {

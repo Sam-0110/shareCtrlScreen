@@ -184,6 +184,12 @@ fn new_run_dir() -> Result<PathBuf, String> {
     let base = std::env::var_os("ProgramData")
         .map(PathBuf::from)
         .ok_or_else(|| "%ProgramData% is not set".to_owned())?;
+    new_dir_under(base.join("ShareCtrlScreen"), "")
+}
+
+/// A new folder `<base>\unlock-probe\<prefix><date>-<time>` with a
+/// `snapshots` folder in it.
+pub(crate) fn new_dir_under(base: PathBuf, prefix: &str) -> Result<PathBuf, String> {
     // "2026-12-09 10:11:12.345678Z" → "20261209-101112"
     let s: String = stamp()
         .chars()
@@ -191,11 +197,11 @@ fn new_run_dir() -> Result<PathBuf, String> {
         .take(14)
         .collect();
     let name = if s.len() == 14 {
-        format!("{}-{}", &s[..8], &s[8..])
+        format!("{prefix}{}-{}", &s[..8], &s[8..])
     } else {
-        format!("run-{}", std::process::id())
+        format!("{prefix}run-{}", std::process::id())
     };
-    let dir = base.join("ShareCtrlScreen").join("unlock-probe").join(name);
+    let dir = base.join("unlock-probe").join(name);
     std::fs::create_dir_all(dir.join("snapshots"))
         .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     Ok(dir)

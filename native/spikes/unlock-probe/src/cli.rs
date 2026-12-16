@@ -21,6 +21,13 @@ usage:
   unlock-probe capture-test
       From the signed-in user's normal console: the agent's capture and encoder, run as
       you for 3 seconds, to compare with what the agent gets as SYSTEM.
+  unlock-probe host-test [--seconds N]
+      From the signed-in user's normal console, no administrator and no service: what the
+      shipped host's capture and encoder do across a lock, and whether input from a user
+      process lifts the lock-screen curtain (U3.0 items 9 and 10). Lock the PC after
+      starting it; it presses Space on the lock screen by itself. Ends 20 seconds after
+      you sign back in, or after N seconds (default 180). Logs and snapshots go to a new
+      folder under %LOCALAPPDATA%\\ShareCtrlScreen\\unlock-probe\\.
   unlock-probe service ... / unlock-probe agent ...
       Started by the probe itself; not for use by hand.";
 
@@ -80,6 +87,7 @@ pub enum Command {
     Agent(Options),
     PipeClient,
     CaptureTest,
+    HostTest { seconds: u32 },
 }
 
 pub fn parse(args: &[String]) -> Result<Command, String> {
@@ -95,6 +103,13 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "pipe-client" => Err("pipe-client takes no options".to_owned()),
         "capture-test" if rest.is_empty() => Ok(Command::CaptureTest),
         "capture-test" => Err("capture-test takes no options".to_owned()),
+        "host-test" => match rest {
+            [] => Ok(Command::HostTest { seconds: 180 }),
+            [flag, n] if flag == "--seconds" => Ok(Command::HostTest {
+                seconds: number(n, "--seconds", 60, 900)?,
+            }),
+            _ => Err("host-test takes only --seconds N".to_owned()),
+        },
         other => Err(format!("unknown command '{other}'")),
     }
 }
