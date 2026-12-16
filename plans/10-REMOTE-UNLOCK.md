@@ -22,7 +22,7 @@ in §8 as device-only and is answered by the U3.0 spike or a phase checklist.
 | S | This plan + structure ([10a](10a-STRUCTURE-AND-FLOWS.md)), adversarial review folded in, Microsoft references read | **in progress**: plan and 10a written, review folded in (§7), Microsoft references read and folded in (§8, §9); 10a revised after U3.0 and its second adversarial review (2026-12-16, 18 findings) folded in (10a §9); D3, D7 and D8 answered by the owner (2026-12-16, §5). Open: the owner's answers to follow-ups F1, F3 and F4 (§10), and S6's own decisions (D4, D6) |
 | U1 | The viewer is told what the host's screen is doing | **complete** (`b6053f0`; review fixes `61cc9b1`, `832fe60`; CI fixes `5b1021a`, `9ae8e4a`, `26b4207`, `fce6796`; reviewed independently in two rounds, the keyframe rule in a third; CI green on Windows, macOS and Linux at `fce6796`), **device-pending**: [checklists/UNLOCK-U1.md](checklists/UNLOCK-U1.md). Nothing of it has run on a Windows device; known gap: §10 F3. As built: §4 U1 |
 | U2 | Service: session events; a sign-in no longer waits out the launch delay | **complete** (`b7d4787`, review fixes `0c31f97`; reviewed independently; CI green on Windows, macOS and Linux at `7884dd6`), **device-pending**: [checklists/UNLOCK-U2.md](checklists/UNLOCK-U2.md). The Windows half has run in CI's tests only, never as a service on a device. As built: §4 U2 |
-| U3 | The agent: the lock screen of a signed-in user | **U3.0 spike in progress** (`native/spikes/unlock-probe`, `3788d53`; built in CI, `73dacfb`): runs 1–3 on one PC (§4 U3.0): **a SYSTEM process in the session unlocked the PC by typing the password** (item 1, yes); SYSTEM captures `Winlogon` with a new device per desktop switch; items 4–7 answered, item 2 answered for a SYSTEM process (the host's own encoder on a locked machine is checked in U3's checklist); the hardware encoder's failure on this PC was a bug of ours, fixed (`e0f9274`). **Open:** the display off (item 3) and the secure screen saver (item 8). 10a is revised for the findings (curtain on `Default`, settle window, a device per desktop, refused input, the pipe's session check), and its adversarial review (18 findings, 3 blockers, all accepted) is folded in (10a §9); U3.0 items 9 and 10 (the shipped host on the curtain and after a lock) are open; `unlock-probe host-test` answers them on one PC with no viewer: [checklists/UNLOCK-U3.0.md](checklists/UNLOCK-U3.0.md). Nothing of U3.1–U3.3 is built; they wait for the answers. As built: §4 U3.0 |
+| U3 | The agent: the lock screen of a signed-in user | **U3.0 spike in progress** (`native/spikes/unlock-probe`, `3788d53`; built in CI, `73dacfb`): runs 1–3 on one PC (§4 U3.0): **a SYSTEM process in the session unlocked the PC by typing the password** (item 1, yes); SYSTEM captures `Winlogon` with a new device per desktop switch; items 4–7 answered, item 2 answered for a SYSTEM process (the host's own encoder on a locked machine is checked in U3's checklist); the hardware encoder's failure on this PC was a bug of ours, fixed (`e0f9274`). **Open:** the display off (item 3) and the secure screen saver (item 8). 10a is revised for the findings (curtain on `Default`, settle window, a device per desktop, refused input, the pipe's session check), and its adversarial review (18 findings, 3 blockers, all accepted) is folded in (10a §9); U3.0 items 9 and 10 answered by `unlock-probe host-test` (run 4): the host's input reaches the curtain (a key lifts it, a mouse move does not), and after a lock the host's capture **does not come back on its device** while a new device works at once; run 4 also found that a `DXGI_ERROR_INVALID_CALL` from a frame request ends the host's stream. Both go into U3.1b; run 5 (`host-test` with release-first and error logging) is pending: [checklists/UNLOCK-U3.0.md](checklists/UNLOCK-U3.0.md). Nothing of U3.1–U3.3 is built; they wait for the answers. As built: §4 U3.0 |
 | U4 | Ctrl+Alt+Del and Lock | not started |
 | U5 | UAC prompts | not started |
 | S6 | Structure and review for the sign-in screen | not started |
@@ -533,6 +533,29 @@ agent that does nothing.
     on this PC with the hardware encoder, and other multi-GPU PCs (machine A of
     checklists/I5.md, whose NVIDIA MFT also failed, may be the same case). The decoder picks its
     MFT the same way (`crates/codec/src/decode.rs:585`); not changed, not reported broken.
+  - **Run 4** (2026-12-16, the same PC, `unlock-probe host-test` at `36f04f8`, as the user, no
+    viewer; the PC was locked before the test was ready, so the lock itself was not seen):
+    - **Item 9, yes.** Capture: a duplication created on the curtain delivered 172 frames there.
+      Input: a mouse move from this user process (no UIAccess) was inserted but did **not** lift
+      the curtain; Space did, and the password screen (`Winlogon`) had input 42 ms later. So the
+      host's own input reaches the curtain (UIAccess only adds reach), and what lifts it is a
+      key, not a mouse move: 10a's viewer hint says "press a key".
+    - **Item 10, no.** After the unlock, the host's `follow` worked and `Duplicator::reinit` on
+      the same device reported success, but no frame came for 2 s (3061 reinits, each followed
+      by a failing frame request); a new device delivered frames at once. This is what the
+      SYSTEM probe saw in run 1, now for the host's own code. So the host after a lock needs
+      U3.1b, and U3.1b needs 10a §4.1's new-device fallback unless releasing first is enough on
+      the same device: `host-test` now tries that before the new device and logs every frame
+      request error (run 5).
+    - **New: a frame-request error that is neither "access lost" nor "access denied" ends the
+      host's stream.** When the password screen came up over the curtain, the frame request
+      returned `DXGI_ERROR_INVALID_CALL` (0x887A0001). `capture` maps it to `Error::Win`
+      (`crates/capture/src/lib.rs:199`, and the metadata calls after `AcquireNextFrame` return
+      any error that way), `platform-windows` to `CaptureError::Backend`
+      (`crates/platform-windows/src/adapters.rs:101`), and the host loop **ends the stream** on
+      it (`crates/engine/src/media/host.rs:1120-1123`). Not yet seen in the shipped host (the
+      app's `app.log` would show `capture: windows: …` and no frames after), but nothing in the
+      code stops it. U3.1b takes it on (below).
   - **U3.0 outcome:** items 1, 4, 5, 6 and 7 are answered on one PC; item 3 is answered for the
     screen on, with the change below; item 2 holds the software path on this PC; the display-off
     case (item 3) and the secure screen saver (item 8) are not yet seen. Four findings change
@@ -545,7 +568,14 @@ agent that does nothing.
   the agent can create a device per desktop (10a §3.5, K22); the `input` crate's keyboard hook
   moves behind a feature the agent does not enable; the handle leak in
   `InputDesktopFollower::follow` (`crates/elevation/src/desktop.rs:58`) is fixed.
-- U3.1b (a fix to the shipped host, ships on its own with the W8 checklist re-run)
+- U3.1b (a fix to the shipped host, ships on its own with the W8 checklist re-run). Run 4
+  answered item 10 (no) and found the stream-ending error, so U3.1b is now three parts: (a) a
+  frame-request error other than "no such output" no longer ends the stream: it is a loss the
+  host recovers from like the others; (b) `reinit` releases the old duplication first (below);
+  (c) if the desktop is reachable and the same device still delivers nothing, the capture
+  creates a new device and the engine rebuilds the encoder on it (10a §4.1's fallback). Run 5
+  (`host-test`) says whether (b) alone brings frames back on this PC; (c) stays as the fallback
+  either way, since run 4 showed the same device can stay dead.
   `Duplicator::reinit` (`crates/capture/src/lib.rs:333`) creates the new duplication before the
   lost one is released, which breaks Microsoft's rule (after `DXGI_ERROR_ACCESS_LOST` "the
   application must release the IDXGIOutputDuplication interface and create a new" one; "already

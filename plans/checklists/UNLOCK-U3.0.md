@@ -112,12 +112,13 @@ What the shipped host does across a lock, run as you with the host's own capture
 
 1. Open a **normal** console (not as administrator) where `unlock-probe.exe` is, and run
    `unlock-probe.exe host-test`. It prints the folder it logs to.
-2. Press **Win+L** within a few seconds. **Touch nothing.** About 5 s after the lock screen
+2. **Wait for `READY`**, then press **Win+L**. **Touch nothing.** About 5 s after the lock screen
    (the picture with the clock) appears, the test moves the mouse and, if that does not bring
    up the password screen, presses Space.
 3. When the password or PIN screen is up (by the test, or after about 15 s by you), sign in.
-4. Back on the desktop, **move the mouse a little** (a still screen gives the capture nothing to
-   deliver). The test ends 20 s later (or after 180 s) and prints a summary.
+4. Back on the desktop, **keep moving the mouse for about 10 s** (a still screen gives the
+   capture nothing to deliver, and the same-device test runs about 2 s after you are back).
+   The test ends 20 s later (or after 180 s) and prints a summary.
 5. Send the folder it printed (`host-test.log` and `snapshots\NN-curtain.bmp`, a picture of the
    lock screen).
 
@@ -137,7 +138,7 @@ question starts with `U3.0 item N`.
 | 7 | Can the agent be the first process of a fresh job object created by the service? | `service.log` `U3.0 item 7` | "assignment ok" |
 | 8 | What does a secure screen saver look like to the agent? | Step 9: the `input desktop … ->` lines (desktop name), the `U3.0 item 3` lines and snapshots while it is up | The desktop's name (expected `Screen-saver`), whether duplication works on it, and whether the lock screen follows on resume |
 | 9 | Does the shipped host capture the curtain, and does its input lift it? | `host-test`: the summary's `item 9` lines; `ITEM 9 (capture)` and `ITEM 9 (input)` in `host-test.log`; `snapshots\NN-curtain.bmp` | Capture: frames on the curtain above 0 and the snapshot shows the lock screen. Input: "brought up the password screen". A refusal is a "no" only for a host without UIAccess (one the user started); the service's host has UIAccess and needs the `app.log` test |
-| 10 | Does the shipped host get frames back after a lock on the device it has? | `host-test`: the summary's `item 10` lines; `ITEM 10` in `host-test.log` | "came back … on the SAME device": yes. "on a NEW device (the old one was given up)": no, and 10a §4.1's fallback is needed. "still lost when the test ended" after you moved the mouse: no, and the fallback did not help either |
+| 10 | Does the shipped host get frames back after a lock on the device it has? | `host-test`: the summary's `item 10` lines; `ITEM 10` in `host-test.log` (with every distinct frame-request error and its count) | "came back … on the SAME device": yes. "on a NEW device (the old one was given up)": no, and 10a §4.1's fallback is needed. The `U3.1b` line says whether releasing the old duplication first, then duplicating on the same device, gives a frame ("WORKS"). "still lost when the test ended" after you moved the mouse: no, and the fallback did not help either |
 
 A line `following the input desktop failed` repeated on the `media` thread means `SetThreadDesktop`
 refused a thread that already owns a device. That is a finding for U3.1 (the agent would need its

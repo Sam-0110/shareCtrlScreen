@@ -795,7 +795,8 @@ by an administrator through an elevated action, designed with U5.
   the session is locked, but nothing secure is on screen and the host shows it as it shows any
   picture on `Default` (§3.5). The `locked` field of `Desktop` (§3.4) is how the wrapper knows.
   The viewer, after 3 s on `normal lock` with no frame, says that the remote computer is locked
-  and that moving the mouse brings up the password screen.
+  and that pressing a key brings up the password screen (a mouse move does not lift the
+  curtain; a Space does, plan 10 §4 U3.0 run 4).
 - The constructor fails with `NoOutput` when the output does not exist, as today, so
   `open_capture`'s fallback to the primary display keeps working (`media/host.rs:487-499`). It
   fails with a backend error when the device cannot be created. It does not fail because the
@@ -863,7 +864,7 @@ If step 3 or 4 fails, the source is `Blocked(reason)`, `reinit` returns `Lost`, 
    `Default`); source = `Local(dup)`.
 3. [H] Sends `hstate normal lock` (the last `Desktop` said `locked`), forces a keyframe. The
    viewer sees the curtain, without a badge; once the display stops sending frames it shows the
-   "move the mouse" hint (§4.1).
+   "press a key" hint (§4.1).
 
 The badge therefore shows only while the password screen (or another `Winlogon` screen) is up.
 If the shipped host cannot capture the curtain (U3.0 item 9), step 2 fails, the source becomes
@@ -922,8 +923,8 @@ display off 60 seconds after the console locks, by default.
 
 1. [W] With the curtain up (the usual case, §3.5), the host's own duplication on `Default`
    delivers nothing while the display sleeps: today's transient, `Local(None)` (§3.8), reported
-   as `hstate normal lock`, so the viewer shows the "move the mouse" hint (§4.1); the first
-   input wakes it. With the password screen up, [W] attaches as in 5.1 and [A] answers
+   as `hstate normal lock`, so the viewer shows the "press a key" hint (§4.1); the first
+   input wakes the display, and a key lifts the curtain. With the password screen up, [W] attaches as in 5.1 and [A] answers
    `Attached { picture: false }`. What the duplication does with the display off, on either
    desktop, is still unseen (U3.0 item 3).
 2. [H] Sends `hstate secure lock`. No frame arrives; the viewer shows the badge and whatever the
@@ -1126,7 +1127,7 @@ accepted; all 18 are accepted. Three were blockers (1–3).
 | 1 | "Locked" rested on the service's relayed events alone; its inbox drops events (`service/src/events.rs:205-209`, loss only logged at `service/src/main.rs:472-477`), so a lost unlock could serve a UAC prompt as the lock screen | §3.5: both sources required, the agent's own query re-read at every evaluation and before every down. §3.6: session filter, `session state` resync at connect and after a loss. U3's checklist: a UAC prompt pending behind a lock |
 | 2 | The verdict was taken on `agent-watch` but acted on by other threads, which followed the input desktop afterwards | §3.5: per-action re-check on the acting thread before device, duplication, section write and every `SendInput`; ups only on `Winlogon`; a retry only if the check still passes. K1 |
 | 3 | `agent-watch` re-evaluated once a second, and the host routed by `serving()`, a message that can be stale; a local `SendInput` refused at a switch was lost (`crates/input/src/lib.rs:100`, `:218` ignore the return) | §3.5: 10 ms desktop poll, re-evaluation on `Attach` and input. §3.8: route on the host's own `Refused`, hold up to 300 ms while connecting, re-route a local insert of 0 with `ERROR_ACCESS_DENIED`, owed ups |
-| 4 | On the curtain the viewer could not tell a locked machine with its display asleep from a frozen one | `Desktop.locked`; `hstate normal lock`; the viewer's "move the mouse" hint after 3 s with no frame (§4.1, §5.1a, §5.4) |
+| 4 | On the curtain the viewer could not tell a locked machine with its display asleep from a frozen one | `Desktop.locked`; `hstate normal lock`; the viewer's "press a key" hint after 3 s with no frame (§4.1, §5.1a, §5.4; "move the mouse" until run 4 showed a mouse move does not lift the curtain) |
 | 5 | A secure screen saver (`Screen-saver`, `adapters.rs:330`'s name) was a dead end | §3.5: an open row, decided with U3.0 item 8 before U3.3; recommended: pointer moves only |
 | 6 | Several captures of one output (pop-outs, `MAX_POPOUTS = 3` at `media/host.rs:252`; the monitor switch opens the new capture at `media/host.rs:706` before closing a pop-out at `:747`) collide with Windows' one duplication per output per process | One attachment per output, `TooMany`, `MAX_ATTACHMENTS = 5`; the engine closes the pop-out first (plan 10 §10 F5); `Detach` on timeout (§3.4, §5.11) |
 | 7 | The host's re-duplication on its existing device after a lock was assumed to work | U3.0 items 9 and 10 gate U3.1b and U3.3; the device-identity fallback and encoder rebuild (§4.1) |

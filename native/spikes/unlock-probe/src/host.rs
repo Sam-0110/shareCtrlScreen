@@ -20,7 +20,12 @@
 //!   old device still fails, the old `Duplicator` is dropped (so this process
 //!   holds no duplication of the output) and a new one, with a new device and a
 //!   new encoder, is tried: 10a §4.1's fallback. The log says which one brought
-//!   the frames back.
+//!   the frames back. Between the two (added after the first `host-test` run,
+//!   where only the new device worked) it tries U3.1b's candidate fix: the old
+//!   duplication is released and the output duplicated again **on the same
+//!   device**, which is what Microsoft's documentation asks for after
+//!   `DXGI_ERROR_ACCESS_LOST`. Every distinct error the frame requests return in
+//!   an outage is logged with its count, so the kind of failure is known.
 //! * **Item 9** (does the host capture and inject on the lock-screen curtain?):
 //!   the frames captured while the session is locked and `Default` has input
 //!   are counted and the first of each lock is saved as a snapshot. Once per
@@ -47,9 +52,12 @@
 //! - SendInput and UIPI ("neither GetLastError nor the return value will
 //!   indicate the failure was caused by UIPI blocking"):
 //!   <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput>
+//! - IDXGIOutput5::DuplicateOutput1 (U3.1b's re-duplication, as `capture` does it):
+//!   <https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_5/nf-dxgi1_5-idxgioutput5-duplicateoutput1>
 //! - WTSQuerySessionInformationW, WTSSessionInfoEx (the lock state):
 //!   <https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsquerysessioninformationw>
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -58,6 +66,13 @@ use std::time::{Duration, Instant};
 use capture::Duplicator;
 use codec::{Codec, Encoder, EncoderConfig};
 use elevation::InputDesktopFollower;
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication,
+    IDXGIResource, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_MOVE, MOUSEINPUT,
@@ -92,6 +107,8 @@ struct Findings {
     /// One line per outage that ended: how and after how long.
     recoveries: Vec<String>,
     fallbacks: u32,
+    /// What U3.1b's candidate (release, then duplicate on the same device) did.
+    release_first: Vec<String>,
     frames: u64,
     encoded: u64,
     encode_errors: u64,
@@ -108,6 +125,8 @@ struct Shared {
     on_default: AtomicBool,
     /// A snapshot of the curtain is wanted (set at each lock).
     want_curtain_snapshot: AtomicBool,
+    /// The capture works; the user may lock the PC.
+    ready: AtomicBool,
     findings: Mutex<Findings>,
 }
 
@@ -122,22 +141,21 @@ pub fn run(seconds: u32) -> Result<(), String> {
     let dir = crate::run::new_dir_under(local_app_data()?.join("ShareCtrlScreen"), "host")?;
     crate::log::init(&dir.join("host-test.log"))?;
     println!("host-test: logging to {}", dir.display());
-    println!(
-        "Lock the PC now (Windows key + L). Then do not touch anything: after about 5 seconds \
-         on the lock screen this test moves the mouse and presses Space by itself. When the \
-         password screen is up, sign in, then move the mouse a little. The test ends 20 seconds \
-         after you are back, or after {seconds} seconds."
-    );
+    println!("Getting ready (a few seconds); do not lock the PC yet…");
     log!("unlock-probe host-test, {}", os_version());
     log!("{}", crate::gpu::per_monitor_dpi());
     log!("{}", crate::gpu::adapters());
     let session = own_session().ok_or("cannot read this process's session")?;
-    log!(
-        "session {session}, lock state at start: {}",
-        lock_state(session)
-    );
+    let at_start = lock_state(session);
+    log!("session {session}, lock state at start: {at_start}");
 
     let shared = Arc::new(Shared::default());
+    if at_start == LockState::Locked {
+        // The lock happened before the test was ready: the lock itself is not
+        // measured, but the curtain still is.
+        log!("the PC was already locked when the test started");
+        shared.want_curtain_snapshot.store(true, Ordering::SeqCst);
+    }
     let watcher = {
         let shared = shared.clone();
         std::thread::Builder::new()
@@ -145,7 +163,7 @@ pub fn run(seconds: u32) -> Result<(), String> {
             .spawn(move || watch(session, seconds, &shared))
             .map_err(|e| format!("cannot start the watcher thread: {e}"))?
     };
-    capture_loop(&dir, &shared);
+    capture_loop(&dir, &shared, seconds);
     shared.stop.store(true, Ordering::SeqCst);
     if watcher.join().is_err() {
         log!("the watcher thread panicked");
@@ -323,9 +341,32 @@ struct Outage {
     last: String,
     /// The old device was given up in this outage.
     new_device: bool,
+    /// Each distinct error the frame requests returned, with its count.
+    errors: BTreeMap<String, u32>,
 }
 
-fn capture_loop(dir: &Path, shared: &Shared) {
+impl Outage {
+    fn errors(&self) -> String {
+        if self.errors.is_empty() {
+            return "none".to_owned();
+        }
+        self.errors
+            .iter()
+            .map(|(e, n)| format!("{n}x {e}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+/// An error's text on one line (HRESULT messages carry line breaks).
+fn one_line(e: &dyn std::fmt::Display) -> String {
+    e.to_string()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn capture_loop(dir: &Path, shared: &Shared, seconds: u32) {
     // SAFETY: once, on this thread, before any COM or Media Foundation use.
     if let Err(e) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
         log!("CoInitializeEx: {e}");
@@ -352,6 +393,15 @@ fn capture_loop(dir: &Path, shared: &Shared) {
                     let enc = new_encoder(&d);
                     dup = Some((d, enc));
                     open_error.clear();
+                    if !shared.ready.swap(true, Ordering::SeqCst) {
+                        println!(
+                            "READY. Lock the PC now (Windows key + L). Then touch nothing: about \
+                             5 seconds after the lock screen appears, this test moves the mouse \
+                             and presses Space by itself. When the password screen is up, sign \
+                             in, then KEEP MOVING THE MOUSE for 10 seconds. The test ends 20 \
+                             seconds after you are back, or after {seconds} seconds."
+                        );
+                    }
                 }
                 Err(e) => {
                     let e = e.to_string();
@@ -368,7 +418,8 @@ fn capture_loop(dir: &Path, shared: &Shared) {
             Ok(Some(frame)) => {
                 if let Some(o) = outage.take() {
                     let line = format!(
-                        "capture came back after {} ms and {} reinit(s), on {}{}",
+                        "capture came back after {} ms and {} reinit(s), on {}{}; frame request \
+                         errors meanwhile: {}",
                         o.since.elapsed().as_millis(),
                         o.reinits,
                         if o.new_device {
@@ -380,7 +431,8 @@ fn capture_loop(dir: &Path, shared: &Shared) {
                             " (after failing while the desktop was reachable)"
                         } else {
                             ""
-                        }
+                        },
+                        o.errors()
                     );
                     log!("ITEM 10: {line}");
                     shared.findings().recoveries.push(line);
@@ -445,7 +497,8 @@ fn capture_loop(dir: &Path, shared: &Shared) {
             Err(e) => {
                 let o = outage.get_or_insert_with(|| {
                     log!(
-                        "ITEM 10: capture lost ({e}); locked: {}, Default has input: {}",
+                        "ITEM 10: capture lost ({}); locked: {}, Default has input: {}",
+                        one_line(&e),
                         shared.locked.load(Ordering::SeqCst),
                         shared.on_default.load(Ordering::SeqCst)
                     );
@@ -456,8 +509,18 @@ fn capture_loop(dir: &Path, shared: &Shared) {
                         failed_while_reachable: false,
                         last: String::new(),
                         new_device: false,
+                        errors: BTreeMap::new(),
                     }
                 });
+                let text = one_line(&e);
+                let n = o.errors.entry(text.clone()).or_default();
+                *n += 1;
+                if *n == 1 {
+                    log!(
+                        "ITEM 10: frame request error after {} ms: {text}",
+                        o.since.elapsed().as_millis()
+                    );
+                }
                 // What the host does: follow the input desktop, then reinit.
                 let follow = follower.follow();
                 if follow.is_ok() {
@@ -490,18 +553,27 @@ fn capture_loop(dir: &Path, shared: &Shared) {
                     .is_some_and(|t| t.elapsed() >= FALLBACK_AFTER);
                 if stuck && !o.new_device {
                     log!(
-                        "ITEM 10: the input desktop has been reachable for {} s and the \
-                         duplication on the old device still fails: giving the old device up \
-                         and trying a new one (10a §4.1's fallback)",
-                        FALLBACK_AFTER.as_secs()
+                        "ITEM 10: the input desktop has been reachable for {} s and the host's \
+                         reinit on the old device still gives no frame (errors: {})",
+                        FALLBACK_AFTER.as_secs(),
+                        o.errors()
                     );
                     o.new_device = true;
-                    shared.findings().fallbacks += 1;
-                    // Encoder first: it holds a reference to the old device.
                     if let Some((d, enc)) = dup.take() {
-                        drop(enc);
+                        // U3.1b's candidate: release the duplication, keep the
+                        // device (this clone and the encoder hold it), duplicate
+                        // again on it.
+                        let device = d.device().clone();
                         drop(d);
+                        let r = same_device_after_release(&device);
+                        log!("ITEM 10 (U3.1b): release, then duplicate on the SAME device: {r}");
+                        shared.findings().release_first.push(r);
+                        // Encoder first: it holds a reference to the old device.
+                        drop(enc);
+                        drop(device);
                     }
+                    log!("ITEM 10: giving the old device up and trying a new one (10a §4.1's fallback)");
+                    shared.findings().fallbacks += 1;
                     continue;
                 }
                 if reinit.is_err() {
@@ -512,13 +584,89 @@ fn capture_loop(dir: &Path, shared: &Shared) {
     }
     if let Some(o) = outage {
         let line = format!(
-            "the capture was still lost when the test ended ({} ms, {} reinit(s), last: {})",
+            "the capture was still lost when the test ended ({} ms, {} reinit(s), last: {}; \
+             errors: {})",
             o.since.elapsed().as_millis(),
             o.reinits,
-            o.last
+            o.last,
+            o.errors()
         );
         log!("ITEM 10: {line}");
         shared.findings().recoveries.push(line);
+    }
+}
+
+/// How long U3.1b's candidate is given to deliver a frame.
+const RELEASE_FIRST_WAIT: Duration = Duration::from_secs(3);
+
+/// Duplicate output 0 of adapter 0 again on `device`, whose old duplication
+/// was released, and wait for a frame. As `capture::duplicate_output` does it:
+/// `DuplicateOutput1` with BGRA, else `DuplicateOutput`.
+fn same_device_after_release(device: &ID3D11Device) -> String {
+    let dupl = match duplicate_on(device) {
+        Ok(d) => d,
+        Err(e) => return format!("duplicating again failed: {e}"),
+    };
+    let start = Instant::now();
+    let mut timeouts = 0u32;
+    let mut errors: BTreeMap<String, u32> = BTreeMap::new();
+    while start.elapsed() < RELEASE_FIRST_WAIT {
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource: Option<IDXGIResource> = None;
+        // SAFETY: a live duplication; out params initialised.
+        match unsafe { dupl.AcquireNextFrame(100, &mut info, &mut resource) } {
+            Ok(()) => {
+                // SAFETY: matched with the successful AcquireNextFrame above.
+                let _ = unsafe { dupl.ReleaseFrame() };
+                return format!(
+                    "WORKS: a frame {} ms after duplicating again ({timeouts} timeouts, errors \
+                     before it: {errors:?})",
+                    start.elapsed().as_millis()
+                );
+            }
+            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => timeouts += 1,
+            Err(e) => {
+                *errors.entry(one_line(&e)).or_default() += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    format!(
+        "no frame within {} s ({timeouts} timeouts of 100 ms, errors: {errors:?}){}",
+        RELEASE_FIRST_WAIT.as_secs(),
+        if errors.is_empty() {
+            "; only timeouts can also mean a still screen (was the mouse moving?)"
+        } else {
+            ""
+        }
+    )
+}
+
+fn duplicate_on(device: &ID3D11Device) -> Result<IDXGIOutputDuplication, String> {
+    // SAFETY: standard DXGI enumeration and duplication on a live device.
+    unsafe {
+        let factory: IDXGIFactory1 =
+            CreateDXGIFactory1().map_err(|e| format!("CreateDXGIFactory1: {}", one_line(&e)))?;
+        let adapter = factory
+            .EnumAdapters1(0)
+            .map_err(|e| format!("EnumAdapters1(0): {}", one_line(&e)))?;
+        let output = adapter
+            .EnumOutputs(0)
+            .map_err(|e| format!("EnumOutputs(0): {}", one_line(&e)))?;
+        let mut first = String::new();
+        if let Ok(output5) = output.cast::<IDXGIOutput5>() {
+            let formats: [DXGI_FORMAT; 1] = [DXGI_FORMAT_B8G8R8A8_UNORM];
+            match output5.DuplicateOutput1(device, 0, &formats) {
+                Ok(d) => return Ok(d),
+                Err(e) => first = format!("DuplicateOutput1: {}; ", one_line(&e)),
+            }
+        }
+        let output1: IDXGIOutput1 = output
+            .cast()
+            .map_err(|e| format!("{first}IDXGIOutput1: {}", one_line(&e)))?;
+        output1
+            .DuplicateOutput(device)
+            .map_err(|e| format!("{first}DuplicateOutput: {}", one_line(&e)))
     }
 }
 
@@ -586,6 +734,11 @@ fn summary(f: &Findings) -> String {
     }
     for r in &f.recoveries {
         s.push_str(&format!("item 10: {r}\n"));
+    }
+    for r in &f.release_first {
+        s.push_str(&format!(
+            "item 10, U3.1b (release, then duplicate on the same device): {r}\n"
+        ));
     }
     s.push_str(&format!(
         "item 10: the old device was given up {} time(s)",
