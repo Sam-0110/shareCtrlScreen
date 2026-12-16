@@ -792,7 +792,7 @@ by an administrator through an elevated action, designed with U5.
   error a loss and no busy loop after a re-duplication that is lost at once). Whether the shipped host gets frames back on
   its device after a lock is U3.0 item 10: not with today's order, and at once when the old
   duplication is released first (plan 10 §4 U3.0 runs 4 and 5). Whether to build this fallback
-  as well is plan 10 D10 (recommended: not now): `reinit` creates a new device when re-duplication on the old one fails, and the
+  as well is plan 10 D10 (the owner: not now; built only if a device's checklist shows the same device dead after releasing first): `reinit` creates a new device when re-duplication on the old one fails, and the
   engine, which compares the device's identity after every successful `reinit`, rebuilds the
   encoder on the new device (today it builds the encoder once per capture object,
   `media/host.rs:627`, and only a monitor switch rebuilds it, `media/host.rs:714-733`).
