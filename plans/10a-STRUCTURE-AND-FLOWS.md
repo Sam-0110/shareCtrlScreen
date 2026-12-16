@@ -12,6 +12,13 @@ Windows behaviour this document relies on was checked against Microsoft's docume
 after the U3.0 spike. §8 below (the sign-in screen) holds constraints only; step S6 writes its
 structure.
 
+**Revised 2026-12-16 after the U3.0 spike** (plan 10 §4 U3.0, runs 1–3 on one Windows 11 PC).
+The runs changed §3.4 (the server's session check is added), §3.5 (the lock-screen curtain, the
+settle window, the agent's devices, refused input), §4.1, §5.1–§5.4, and added K22–K25. The
+agent still acts only on `Winlogon` (K1) and the normal desktop's path is still today's code
+(K17). This revision has **not yet had its adversarial review**; it is reviewed before U3.1 is
+built, with two device checks on the shipped host that bear on it (plan 10 U3.0 items 9, 10).
+
 ## 1. Ownership
 
 | Owner | Owns | Does not own |
@@ -47,7 +54,9 @@ crates/elevation/src/session.rs          locked? (U3). Session-change events as 
                                          service/src/events.rs in U2: the elevation crate is
                                          Windows-only, and the values must be tested on every OS
 crates/elevation/src/desktop.rs          follow(): close the handle when SetThreadDesktop fails
-crates/capture/src/lib.rs                Duplicator: device creation split from duplication (U3.1)
+crates/capture/src/lib.rs                Duplicator: device creation split from duplication (U3.1);
+                                         reinit releases before it duplicates again, the device is
+                                         made on the output's adapter (U3.1b)
 crates/input/Cargo.toml                  feature `keyhook` (default on); the agent builds without it
 crates/platform-windows/src/secure_desktop.rs (new)
                                          AgentClient, SecureDesktopCapture, the forwarding injector
@@ -270,12 +279,21 @@ fault, not a squatter.
 server cannot act as the host's user; without the second flag the level would be impersonation.
 `ERROR_PIPE_BUSY` (the one instance is taken) is a retry at the next `reinit`, not an error.
 
-**The host's check of the server.** The pipe object's owner is SYSTEM (`GetSecurityInfo` on the
-handle, which is why the host has `READ_CONTROL`). The host never needs to open the agent's
-process. `GetNamedPipeServerSessionId` is documented only for a handle the server created; if
-the U3.0 spike shows it works on the host's handle, "the server's session is the host's own" is
-added as a second check, and recorded as resting on a device test. An elevated administrator
-could create a pipe owned by SYSTEM; an administrator is outside what this check defends
+**The host's check of the server.** Two checks, both before the host sends anything:
+
+1. The pipe object's owner is SYSTEM (`GetSecurityInfo` on the handle, which is why the host has
+   `READ_CONTROL`). The owner is SYSTEM only because the agent sets it (K14): a pipe a SYSTEM
+   process creates without an explicit owner is owned by `BUILTIN\Administrators`, the default
+   owner of a SYSTEM token (U3.0 run 1), and fails this check.
+2. The server's session is the host's own: `GetNamedPipeServerSessionId` on the host's handle.
+   Microsoft documents the call only for a handle the server created; on a client's handle it
+   returned the server's session in U3.0 runs 1–3 (both from the agent and from a process of
+   the signed-in user), so this check **rests on a device test**, and the U3 checklist repeats
+   it. If the call fails, the connection is closed and the failure logged: the check is never
+   skipped.
+
+The host never needs to open the agent's process. An elevated administrator could create a pipe
+owned by SYSTEM in the host's session; an administrator is outside what these checks defend
 against.
 
 **The agent's check of the client.** The client's process (`GetNamedPipeClientProcessId`, a
@@ -359,7 +377,7 @@ started by hand does nothing.
 
 | Input desktop | Session | Machine switch (U5, D7) | The agent |
 |---|---|---|---|
-| `Default` | any | any | Nothing (`Refusal::NotSecure`) |
+| `Default` | any | any | Nothing (`Refusal::NotSecure`); the lock-screen curtain is here (below) |
 | `Winlogon` | locked | any | Serves: `kind: Lock` |
 | `Winlogon` | not locked | on | Serves: `kind: Prompt` |
 | `Winlogon` | not locked | off or absent | Nothing (`Refusal::NotAllowed`) |
@@ -372,8 +390,28 @@ query can fail and can answer "unknown". **Anything but a positive "locked" coun
 locked**, so a doubt falls to the row that needs the administrator's switch. The machine switch
 is a value under `HKLM` that only administrators can write. The agent reads none of this from
 the host, the user's registry hive or the user's files. Until U5 the switch is not read and
-counts as off. The order of the lock event and the desktop switch is not documented; the U3.0
-spike measures it, and `agent-watch` re-evaluates on both.
+counts as off.
+
+**What a locked session looks like** (U3.0 runs 1–3; not documented). When the session locks,
+the input desktop becomes `Winlogon` for 0.3–1.3 s and then `Default` again: the **curtain** (the
+picture and clock of the lock screen) is drawn on `Default`, and stays there as long as nobody
+touches the PC (1 min 46 s in one run). A key or a click on the curtain brings up the password
+or PIN screen, which is on `Winlogon` (50 ms after a Space in runs 2 and 3). So a locked session
+is mostly on `Default`, and the curtain is the host's to show and to send input to, like any
+other picture on `Default` (K17): the agent does not serve it. Whether the shipped host captures
+the curtain and its input reaches it is U3.0 item 9, a device check of the host as it ships.
+
+**The settle window.** The order of the lock event and the desktop switch is not documented. On
+the device the input desktop became `Winlogon` 6–20 ms **before** the service received
+`SESSION_LOCK`, and on unlock `SESSION_UNLOCK` arrived 12–19 ms **before** the input desktop
+became `Default` again; a lock-state query at the moment of the switch still read the old state
+(it changed about 60 ms later). So for a few milliseconds at every lock and unlock the table
+reads "`Winlogon`, not locked", which is the UAC row. The agent therefore takes that row only
+after it has held for **500 ms** since the last change of either input; until then its verdict
+is **pending**: it starts no capture, injects no down, ends every attachment if the session has
+just unlocked, and holds an `Attach` (within the host's 2 s wait) until the verdict settles.
+Without the window, every lock and unlock would flash the UAC message (`NotAllowed`) at the
+viewer. `agent-watch` re-evaluates on both inputs and when the window ends.
 
 **Threads**, each created for one job. None creates a window, installs a hook or enters a COM
 single-threaded apartment, so `SetThreadDesktop` works on all of them.
@@ -382,7 +420,7 @@ single-threaded apartment, so `SetThreadDesktop` works on all of them.
 |---|---|
 | `agent-pipe` | Overlapped accept and read; checks the client; routes messages. On disconnect: end every attachment, release held keys (below), accept again |
 | `agent-write` | The one writer: a bounded queue of outgoing messages |
-| `agent-capture-<a>` | One per attachment: follow the input desktop (`elevation::InputDesktopFollower`), duplicate the output, copy changed rectangles into the section, queue `Frame`, wait for `Ack` |
+| `agent-capture-<a>` | One per attachment: follow the input desktop (`elevation::InputDesktopFollower`), create its own device on the output's adapter, duplicate the output, copy changed rectangles into the section, queue `Frame`, wait for `Ack` |
 | `agent-input` | Follow the input desktop before every event, inject with `input::Injector` |
 | `agent-watch` | Re-evaluates the table above when the duplication reports access lost, when the service signals a session change, and once a second; queues `Desktop` on change |
 | `agent-control` | The control channel to the service (§3.6); exits the process when the service's end closes |
@@ -390,6 +428,18 @@ single-threaded apartment, so `SetThreadDesktop` works on all of them.
 **Capture rules.**
 - An attachment exists only while the table says "serves". When it stops, every capture thread
   drops its duplication and its section, and `Desktop { serving: false }` goes out.
+- **A device per desktop.** A capture thread creates its D3D11 device after its thread is on the
+  input desktop, on the adapter the output is connected to (Microsoft: the device "must be
+  created from the adapter to which the output is connected"). After a duplication is lost it
+  releases the duplication, then the device, and only then creates a new device and duplicates
+  again. It never duplicates again on a device created before a desktop switch: in U3.0 run 2,
+  after every desktop switch a new duplication on the old device delivered no frame (it failed
+  with `E_INVALIDARG`, or succeeded and then lost access on every frame), while a new device
+  and duplication, about 20 ms to create, delivered frames at the first try (15 of 18 switches;
+  the other 3 were followed by another switch within 300 ms). The run does not separate the
+  device from a second cause (the old duplication was still held, which Microsoft lists as an
+  `E_INVALIDARG` reason), so the agent removes both. The agent has no encoder, so a new device
+  costs it nothing but the copy into the section.
 - A duplication loss that is not a desktop change (a mode change) ends that attachment with
   `Resized`; the host attaches again and reads the new size.
 - One section, one writer: a capture thread writes its section only after the previous `Ack`.
@@ -414,6 +464,12 @@ single-threaded apartment, so `SetThreadDesktop` works on all of them.
   the input desktop is `Default` again, releasing is the host's job (§3.8), because the agent
   does not inject there.
 - Pointer events are mapped with the last `TargetRect`, exactly as the host's injector maps them.
+- **A refused event is not delivered.** `SendInput` from a thread on a desktop that does not
+  have input inserts nothing and fails with `ERROR_ACCESS_DENIED` (U3.0 runs 1–3; Microsoft
+  documents only that UIPI refusals are silent). The input thread then follows the input desktop
+  and sends the event once more; if that is refused too, the event is dropped and counted. A
+  down that was not inserted is not recorded as held. Fewer events inserted than sent, with any
+  other error, is logged once per kind and handled the same way.
 
 **Logging.** `sharectrl-agent.log` next to the binary, for the reason the service logs there
 (`service/src/main.rs:124-127`); appended, with a size cap and one rotation, not truncated at
@@ -609,7 +665,13 @@ by an administrator through an elevated action, designed with U5.
 - `dimensions()`: the size the duplication reports, or the attached size. Without either
   (`Local(None)`, `Blocked`) the output's mode as the duplication would report it, not the
   rotated desktop rectangle `displays.rs` uses.
-- `device()`: the wrapper's device, the same in every state.
+- `device()`: the wrapper's device, the same in every state. The host's own thread never leaves
+  `Default` (its follow of `Winlogon` is denied), so the agent's rule of a device per desktop
+  (§3.5) does not apply to it; its local re-duplication releases the old duplication first
+  (U3.1b, as Microsoft requires after `ACCESS_LOST`). Whether the shipped host gets frames back on
+  its device after a lock is U3.0 item 10.
+- The curtain is `Local(dup)`, `Normal`: the session is locked, but nothing secure is on screen
+  and the host shows it as it shows any picture on `Default` (§3.5).
 - The constructor fails with `NoOutput` when the output does not exist, as today, so
   `open_capture`'s fallback to the primary display keeps working (`media/host.rs:308-318`). It
   fails with a backend error when the device cannot be created. It does not fail because the
@@ -645,12 +707,17 @@ Each of host and agent then follows the existing `Supervisor` states (`Wanted`, 
 
 ### 5.1 The machine locks during a session
 
+What the viewer sees, in order (§3.5): the lock screen for about a second while `Winlogon` has
+input, then the curtain on `Default` until someone touches it. Steps 1–8 are the first part;
+the second part is §5.1a.
+
 1. [W] The local duplication reports access lost; `acquire` returns `Lost`.
 2. [H] The loop calls `reinit` (`media/host.rs:790-791`).
 3. [W] `OpenInputDesktop` is denied. The setting is on; the client is connected (or connects
    now) and says `serving: Lock`. [W] sends `Attach { a, output }`.
-4. [A] Its own table says "serves": it duplicates the output, creates the section, hands the host
-   a handle, answers `Attached`.
+4. [A] Its verdict is pending until the lock event arrives (§3.5, 6–20 ms), then "serves": it
+   creates its device, duplicates the output, creates the section, hands the host a handle,
+   answers `Attached`.
 5. [W] Validates and maps the section, creates its texture, source = `Agent`; `reinit` returns
    `Ok`.
 6. [H] Re-reads the size, reads `screen_state()` = `Secure(Lock)`, sends `hstate secure lock`,
@@ -662,14 +729,29 @@ Each of host and agent then follows the existing `Supervisor` states (`Wanted`, 
 If step 3 or 4 fails, the source is `Blocked(reason)`, `reinit` returns `Lost`, [H] sends
 `hstate blocked` and retries every 250 ms as today; see 5.5.
 
+### 5.1a The lock screen gives way to the curtain
+
+1. [A] `agent-watch` sees `Default`: every attachment ends, `Desktop { serving: false }` goes out.
+2. [W] `acquire` returns `Lost`; [H] calls `reinit`; the local follow works (the curtain is on
+   `Default`); source = `Local(dup)`.
+3. [H] Sends `hstate normal`, forces a keyframe. The viewer sees the curtain, without a badge.
+
+The badge therefore shows only while the password screen (or another `Winlogon` screen) is up.
+If the shipped host cannot capture the curtain (U3.0 item 9), step 2 fails, the source becomes
+`Blocked`, and this flow is redesigned before U3.3; nothing here is built on the assumption.
+
 ### 5.2 The controller unlocks it
 
-1. [VU] The controller presses a key. [V] sends the usual input messages.
+1. [VU] On the curtain, the controller presses a key or clicks. [V] sends the usual input
+   messages.
 2. [H] The control gate is open; the driver calls `dispatch` (`session/driver.rs:1044-1050`).
-3. [W] The local follow is denied and the agent is serving: the event is queued for [A] and
-   entered in the ledger.
-4. [A] Its input thread follows the input desktop and injects. The lock screen shows the password
-   box; the controller types and presses Enter; Windows signs in.
+3. [W] The curtain is on `Default`: the local route injects it. The password screen comes up on
+   `Winlogon`; the local duplication is lost and flow 5.1 steps 2–7 run (source = `Agent`,
+   `hstate secure lock`).
+4. [W] The controller types: the local follow is denied and the agent is serving, so each event
+   is queued for [A] and entered in the ledger. [A]'s input thread follows the input desktop and
+   injects; the password box fills; Enter signs in (U3.0 run 3: the session unlocked 35 ms after
+   an Enter injected this way).
 5. [A] `agent-watch` sees `Default`: every attachment ends, `Desktop { serving: false }` goes
    out. The Enter key may still be down.
 6. [W] `acquire` returns `Lost`; [H] calls `reinit`; the local follow works; source =
@@ -685,10 +767,16 @@ If step 3 or 4 fails, the source is `Blocked(reason)`, `reinit` returns `Lost`, 
    (`pans/00-OVERVIEW-AND-PROTOCOL.md:118-130`). In approve mode nobody answers and the request
    times out; nothing in this plan changes that.
 2. [H] `open_capture` calls `create_capture`. [W] creates the device, then runs its first
-   `reinit`: follow denied → agent → source = `Agent`. `create_capture` succeeds.
+   `reinit`. Usually the curtain is up: the local follow works and the source is `Local(dup)`
+   (flow 5.1a). If the password screen is up: follow denied → agent → source = `Agent`.
+   `create_capture` succeeds either way.
 3. [H] Creates the encoder on the wrapper's device (`media/host.rs:422`) and continues as in 5.1
-   from step 6. That this works while the Winlogon desktop has input is what U3.0 establishes;
-   a failure here ends the media loop today, which is why U3.0 gates the phase.
+   from step 6, or as on any desktop. The host's encoder lives in the host's process on the
+   host's device, which never attaches to `Winlogon`; U3.0 showed that a SYSTEM process attached
+   to `Winlogon` can create and run encoders there (the software encoder; the hardware one
+   failed on that PC for an unrelated reason, plan 10 §4 U3.0 item 2). That the host's encoder
+   keeps working while `Winlogon` has input is checked by U3's checklist; a failure here ends
+   the media loop today.
 
 If the agent cannot attach, `create_capture` still succeeds with source = `Blocked`: the loop
 runs, sends `hstate blocked`, and retries. `open_capture`'s own wait (`host.rs:331-341`) then
@@ -699,7 +787,11 @@ serves only the other platforms.
 This is the usual state of a machine someone connects to while it is locked: Windows turns the
 display off 60 seconds after the console locks, by default.
 
-1. [W] Attaches as in 5.1. [A] answers `Attached { picture: false }`.
+1. [W] With the curtain up (the usual case, §3.5), the host's own duplication on `Default`
+   delivers nothing while the display sleeps: today's transient, `Local(None)` (§3.8), and the
+   first input wakes it. With the password screen up, [W] attaches as in 5.1 and [A] answers
+   `Attached { picture: false }`. What the duplication does with the display off, on either
+   desktop, is still unseen (U3.0 item 3).
 2. [H] Sends `hstate secure lock`. No frame arrives; the viewer shows the badge and whatever the
    decoder last had, which the message under the badge explains ("the remote display is asleep;
    move the mouse to wake it").
@@ -850,6 +942,10 @@ across a pause idles on its unacknowledged frame.
 | K18 | `sas` and `lock` are honoured only for a session with control; `sas` at most once a second; `lock` is advertised only in `password` mode. |
 | K19 | An attachment the host is not waiting for is closed and detached by the reader; no section handle outlives its attachment. |
 | K20 | Nothing on `sct-transport` waits for the pipe. |
+| K22 | An agent capture thread creates its device after following the input desktop, on the output's adapter, and never duplicates again on a device created before a desktop switch. Every duplication is released before another of the same output is created, in the agent and in the host. |
+| K23 | The agent acts on "`Winlogon`, not locked" only after that state has held for the settle window (§3.5). While pending it starts no capture and injects no down. |
+| K24 | An input event `SendInput` did not insert is not counted as delivered and a down that was not inserted is not recorded as held, in the agent and in the host's ledger. |
+| K25 | The pipe's server check is the owner (SYSTEM) and the server's session (the host's own); a failure of either call closes the connection. |
 | K21 | While the host is `blocked`, the viewer shows neither the main video nor a pop-out, and no frame from before the block is shown afterwards: not the one it held, and not one that arrives late (nothing older than the first keyframe after a block is decoded). Residual, plan 10 §10 F3: a **keyframe** from before the block that arrives only after its end cannot be told from the host's restart keyframe and is shown until that one comes; a present already under way when the block lands may finish. |
 
 ## 8. The sign-in screen: constraints for step S6

@@ -22,7 +22,7 @@ in §8 as device-only and is answered by the U3.0 spike or a phase checklist.
 | S | This plan + structure ([10a](10a-STRUCTURE-AND-FLOWS.md)), adversarial review folded in, Microsoft references read | **in progress**: plan and 10a written, review folded in (§7), Microsoft references read and folded in (§8, §9). Open: the owner's answers to D3, D7 and D8 (§5) |
 | U1 | The viewer is told what the host's screen is doing | **complete** (`b6053f0`; review fixes `61cc9b1`, `832fe60`; CI fixes `5b1021a`, `9ae8e4a`, `26b4207`, `fce6796`; reviewed independently in two rounds, the keyframe rule in a third; CI green on Windows, macOS and Linux at `fce6796`), **device-pending**: [checklists/UNLOCK-U1.md](checklists/UNLOCK-U1.md). Nothing of it has run on a Windows device; known gap: §10 F3. As built: §4 U1 |
 | U2 | Service: session events; a sign-in no longer waits out the launch delay | **complete** (`b7d4787`, review fixes `0c31f97`; reviewed independently; CI green on Windows, macOS and Linux at `7884dd6`), **device-pending**: [checklists/UNLOCK-U2.md](checklists/UNLOCK-U2.md). The Windows half has run in CI's tests only, never as a service on a device. As built: §4 U2 |
-| U3 | The agent: the lock screen of a signed-in user | **U3.0 spike in progress** (`native/spikes/unlock-probe`, `3788d53`; built in CI, `73dacfb`): runs 1–3 on one PC (§4 U3.0): **a SYSTEM process in the session unlocked the PC by typing the password** (item 1, yes); SYSTEM captures `Winlogon` with a new device per desktop switch; items 2 and 4–7 answered. **Open:** the display off (item 3) and the secure screen saver (item 8). Four findings change 10a, so U3's structure is reviewed again before U3.1: [checklists/UNLOCK-U3.0.md](checklists/UNLOCK-U3.0.md). Nothing of U3.1–U3.3 is built; they wait for the answers. As built: §4 U3.0 |
+| U3 | The agent: the lock screen of a signed-in user | **U3.0 spike in progress** (`native/spikes/unlock-probe`, `3788d53`; built in CI, `73dacfb`): runs 1–3 on one PC (§4 U3.0): **a SYSTEM process in the session unlocked the PC by typing the password** (item 1, yes); SYSTEM captures `Winlogon` with a new device per desktop switch; items 2 and 4–7 answered. **Open:** the display off (item 3) and the secure screen saver (item 8). 10a is revised for the findings (curtain on `Default`, settle window, a device per desktop, refused input, the pipe's session check) and awaits its adversarial review; U3.0 items 9 and 10 (the shipped host on the curtain and after a lock) are open and need only the host's `app.log`: [checklists/UNLOCK-U3.0.md](checklists/UNLOCK-U3.0.md). Nothing of U3.1–U3.3 is built; they wait for the answers. As built: §4 U3.0 |
 | U4 | Ctrl+Alt+Del and Lock | not started |
 | U5 | UAC prompts | not started |
 | S6 | Structure and review for the sign-in screen | not started |
@@ -388,6 +388,13 @@ agent that does nothing.
   6. Does `GetNamedPipeServerSessionId` work on a client handle (10a §3.4)?
   7. Can the agent be the first process of a fresh job object created by the service (§8 row 6)?
   8. What does a secure screen saver look like to the agent (input desktop `ScreenSaver`)?
+  9. *(added after run 1)* Does the shipped host, as the signed-in user on `Default`, capture the
+     lock-screen curtain, and does its injected key or click lift it? (10a §5.1a, §5.2.)
+  10. *(added after run 2)* Does the shipped host get frames back after a lock and unlock, on
+     the device it already has? Its `reinit` duplicates again while still holding the lost
+     duplication (`crates/capture/src/lib.rs:333`), against Microsoft's rule, and on the probe
+     the same pattern never recovered. Items 9 and 10 need no probe: the host's `app.log` while
+     a viewer is connected across a lock, the curtain and an unlock answers both.
   - **As built** (device runs: [checklists/UNLOCK-U3.0.md](checklists/UNLOCK-U3.0.md)):
     `native/spikes/unlock-probe`, a standalone crate outside the workspace that uses the shipped
     `capture` and `codec` crates unchanged. `unlock-probe run` (administrator) installs a
@@ -513,29 +520,44 @@ agent that does nothing.
     that list is empty or the call fails (the old behaviour), then to the software encoder;
     it logs the encoders it found and which one it uses, shuts every activated MFT down
     (`IMFActivate::ShutdownObject`, which it never did), and no longer leaks a reference to
-    each listed MFT. **Device-pending:** `unlock-probe capture-test` on this PC must print
-    `encoder: hardware`. If the capture adapter's own encoder fails too, the cause is not
-    the adapter and this fix only adds the log lines that show it. The decoder picks its
+    each listed MFT. **Verified on this PC** (2026-12-16, `capture-test` with
+    the probe built from the fix): `MFTEnum2` listed "NVIDIA H.264 Encoder MFT" and "Microsoft
+    AVC DX12 Encoder" for the NVIDIA adapter, the NVIDIA MFT opened, `encoder: hardware`, 0
+    errors. So the cause was the adapter mismatch. Not yet checked: the W8 latency checklist
+    on this PC with the hardware encoder, and other multi-GPU PCs (machine A of
+    checklists/I5.md, whose NVIDIA MFT also failed, may be the same case). The decoder picks its
     MFT the same way (`crates/codec/src/decode.rs:585`); not changed, not reported broken.
   - **U3.0 outcome:** items 1, 4, 5, 6 and 7 are answered on one PC; item 3 is answered for the
     screen on, with the change below; item 2 holds the software path on this PC; the display-off
     case (item 3) and the secure screen saver (item 8) are not yet seen. Four findings change
-    10a before U3.1 is built, so U3's structure goes back to review with them: a new device
+    10a before U3.1 is built (10a revised 2026-12-16; its adversarial review is pending): a new device
     and encoder on each desktop switch (run 2, item 3); the locked session is mostly on
     `Default` (run 1, item 5); the pipe needs its explicit SYSTEM owner (run 1, item 6);
     `SendInput` from the wrong desktop fails loudly with `ERROR_ACCESS_DENIED` (item 4), which
     the agent can use to notice that it is on the wrong desktop.
-- U3.1 (no behaviour change) `capture::Duplicator` splits device creation from duplication; the
-  `input` crate's keyboard hook moves behind a feature the agent does not enable; the handle leak
-  in `InputDesktopFollower::follow` (`crates/elevation/src/desktop.rs:58`) is fixed.
+- U3.1 (no behaviour change) `capture::Duplicator` splits device creation from duplication, so
+  the agent can create a device per desktop (10a §3.5, K22); the `input` crate's keyboard hook
+  moves behind a feature the agent does not enable; the handle leak in
+  `InputDesktopFollower::follow` (`crates/elevation/src/desktop.rs:58`) is fixed.
+- U3.1b (a fix to the shipped host, ships on its own with the W8 checklist re-run) Two places
+  where `capture` breaks Microsoft's documented rules, found while reading U3.0's results:
+  `Duplicator::reinit` (`crates/capture/src/lib.rs:333`) creates the new duplication before the
+  lost one is released (after `DXGI_ERROR_ACCESS_LOST` "the application must release the
+  IDXGIOutputDuplication interface and create a new" one; "already duplicating this desktop
+  output" is an `E_INVALIDARG` cause), and `create_device` (`lib.rs:345`) always uses the
+  default adapter although the device "must be created from the adapter to which the output is
+  connected", so a monitor on a second GPU cannot be captured. U3.0 item 10 says how much the
+  first one costs today; the fix is right either way.
 - U3.2 The pipe (`agent-ipc`, `elevation::pipe`), the agent's launch and supervision.
-- U3.3 The agent's capture and input **while the session is locked**; the wrapper and the
+- U3.3 The agent's capture and input **while the session is locked**, with the settle window,
+  a device per desktop and refused input handled (10a §3.5, K22–K24); the wrapper and the
   forwarding injector; the held-key ledger; `hstate secure`; the setting.
 - Tests: the wrapper's state machine against a fake agent; framing and limits (oversized,
   truncated, unknown, wrong version, out of state); attachment ids and late answers; the held-key
   ledger across source changes; the engine loopback with a mock that changes source.
-- Acceptance: lock the host, see the lock screen, dismiss it, type the password or PIN, arrive on
-  the desktop, in one session without reconnecting. The same when connecting to an already locked
+- Acceptance: lock the host, see the lock screen and then the curtain, lift the curtain, type
+  the password or PIN, arrive on the desktop, in one session without reconnecting; no UAC
+  message flashes at the lock or the unlock. The same when connecting to an already locked
   host in password mode, with its display asleep. Win+L from the viewer leaves no key stuck.
   Clicks land right on a scaled second monitor. A UAC prompt still shows `blocked`. Latency on
   the normal desktop is unchanged against the W8 checklist.
@@ -707,7 +729,7 @@ named checklist). Builders cite these pages in their modules' `//! ## References
 | 1 | The sign-in screen, the Ctrl+Alt+Del screen and UAC prompts are on the `Winlogon` desktop of `WinSta0`; user programs cannot open it | **Confirmed.** "The Winlogon desktop's security descriptor allows access to a very restricted set of accounts, including the LocalSystem account"; the system switches to it "when the user presses the CTRL+ALT+DEL key sequence, or when the User Account Control (UAC) dialog box is open". The lock screen is only called "a secure desktop" | `W/winstation/desktops`, `W/secauthn/winlogon-states` | The allow-list of `Winlogon` (10a §3.5) stands. A secure screen saver uses a third desktop, `ScreenSaver`: U3.0 item 8 |
 | 2 | Desktop Duplication of the secure desktop needs LocalSystem | **Confirmed** for the account ("only an application that runs at LOCAL_SYSTEM can access the secure desktop"); a desktop switch or mode change gives `DXGI_ERROR_ACCESS_LOST`; not available in session 0. **Device** for the thread's desktop. New: "A process can have only one desktop duplication interface on a single desktop output"; `DXGI_ERROR_UNSUPPORTED` and `DXGI_ERROR_SESSION_DISCONNECTED` are retry cases | `W/api/dxgi1_2/nf-dxgi1_2-idxgioutput1-duplicateoutput`, `…/nf-dxgi1_2-idxgioutputduplication-acquirenextframe`, `W/direct3d11/direct3d-11-1-features` | The agent must be in the user's session (it is). One duplication per output in the agent: 10a §3.5 |
 | 3 | Desktop Duplication with the display asleep | **Device.** Documented nearby: "when the console is locked, Windows waits for 60 seconds of inactivity before powering off the display" | `https://learn.microsoft.com/en-us/troubleshoot/windows-client/shell-experience/monitor-powers-off-when-pc-locked` | Connecting to an already locked host normally meets a display that is off: 10a §5.4 is the common path. U3.0 item 3 |
-| 4 | The hardware encoder works while the Winlogon desktop has input | **Device.** Nothing documented either way | — | U3.0 item 2 |
+| 4 | The hardware encoder works while the Winlogon desktop has input | **Device.** Nothing documented either way | — | U3.0 item 2. **Run 1–3:** a SYSTEM process attached to `Winlogon` created and ran the software encoder there; the hardware one failed on that PC for an unrelated reason (the adapter mismatch, fixed in the codec) |
 | 5 | `TokenSessionId` on a duplicate of a LocalSystem token needs SeTcbPrivilege and gives a SYSTEM process in that session | **Confirmed** ("must have the Act As Part Of the Operating System privilege"; "The process is run in the session specified in the token") | `W/api/winnt/ne-winnt-token_information_class`, `W/api/processthreadsapi/nf-processthreadsapi-createprocessasuserw` | 10a §3.7 launch stands |
 | 6 | A process in a user's session can be put in a job object created in session 0 | **Confirmed with a condition:** "A job is associated with the session of the first process to be assigned to the job"; all its processes must be in that session | `W/api/jobapi2/nf-jobapi2-createjobobjectw`, `…/nf-jobapi2-assignprocesstojobobject` | A fresh job per agent launch, the agent its first process, never reused across sessions (10a §3.7). U3.0 item 7 confirms |
 | 7 | A SYSTEM process can read whether a session is locked | **Partly.** `WTSINFOEX_LEVEL1.SessionFlags` has `LOCK`, `UNLOCK` and `UNKNOWN` (0xFFFFFFFF); the query fails when Remote Desktop Services is not running; on Windows 7 the two values are reversed. `LockWorkStation`'s page says the documented way to know is the session notification. Timing against the desktop switch: **Device** | `W/api/wtsapi32/ns-wtsapi32-wtsinfoex_level1_w`, `…/nf-wtsapi32-wtsquerysessioninformationw`, `W/api/winuser/nf-winuser-lockworkstation` | The service's lock and unlock events are the primary source; the query gives the value at start; unknown never counts as locked (10a §3.5). U3.0 item 5 |
@@ -728,6 +750,8 @@ named checklist). Builders cite these pages in their modules' `//! ## References
 | 22 | A volatile registry value under `HKLM` disappears at restart | **Partly.** Volatility belongs to a key, is "ignored for keys that already exist", and lasts until "a full shutdown"; "a fast startup shutdown is the default" | `W/api/winreg/nf-winreg-regcreatekeyexw` | A volatile key with its own security descriptor; the service clears stale names when it starts (10a §3.4) |
 | 23 | The agent can make itself Per-Monitor-V2 aware without a manifest | **Confirmed**: the call must come "before you call any APIs that depend on the DPI awareness"; `ERROR_ACCESS_DENIED` means it was already set; Windows 10 1703 or later | `W/api/winuser/nf-winuser-setprocessdpiawarenesscontext` | 10a §3.5 start-up |
 | 24 | The lock action reports whether the machine locked | **No.** `LockWorkStation` "executes asynchronously"; success means "the operation has been initiated" | `W/api/winuser/nf-winuser-lockworkstation` | `actr` for `lock` means "requested"; the viewer learns of the lock from `hstate` (10a §5.7) |
+| 25 | After `DXGI_ERROR_ACCESS_LOST` the duplication can be made again on the same device while the lost one is still held | **No.** "In this situation, the application must release the IDXGIOutputDuplication interface and create a new IDXGIOutputDuplication"; `E_INVALIDARG` when "the calling application is already duplicating this desktop output" (read 2026-12-16) | `W/api/dxgi1_2/nf-dxgi1_2-idxgioutputduplication-acquirenextframe`, `W/api/dxgi1_2/nf-dxgi1_2-idxgioutput1-duplicateoutput` | U3.1b fixes `Duplicator::reinit`; the agent releases before it duplicates again (10a K22) |
+| 26 | A duplication's device can be on any adapter | **No.** The device "must be created from the adapter to which the output is connected" (read 2026-12-16) | `W/api/dxgi1_2/nf-dxgi1_2-idxgioutput1-duplicateoutput` | U3.1b creates the device on the output's adapter; the agent does too (10a §3.5) |
 
 Nothing in this plan counts as working until its device checklist passes (decision #15).
 
@@ -781,3 +805,4 @@ For the owner's open decisions (§5), from the reading:
 | F1 | **A brief "no console session" is treated as a session change.** `WTSGetActiveConsoleSessionId` returns 0xFFFFFFFF while the console session is being attached or detached (§8 row 13). `Supervisor::follow` (`service/src/supervise.rs`) resets on it, so the same session id coming back counts as new: a second host is launched while the first still runs, it steps aside with exit code 0, the policy records a clean exit, and the first host is no longer watched. If that host later crashes it is not relaunched until the session really changes. The behaviour predates U2 (the old `poll` did the same) and was kept unchanged there | U2 review, 2026-11-27 | **Open: the owner decides** whether to fix it now as its own small task (recommended: ignore a "no session" shorter than a few polls, and keep watching the running host across it) or leave it |
 | F2 | **`full_session_over_real_webrtc` could fail on the untouched tree** ("surface hidden after the session", `crates/engine/tests/loopback.rs`): the test asserted the surface was hidden the moment both roles were idle, but the hide is queued after that and applied asynchronously. About one suite run in ten on `5e8ac67` in a loaded container | U1 build, 2026-11-27 | **Fixed** in the test (`d4ac638`): it waits for the hide. The engine's order is as designed (U1 review) |
 | F3 | **The viewer cannot tell which video belongs to after a block.** `hstate` and video travel separately, so the viewer does not know which frame is the host's first after a block. U1 uses "the next keyframe", which leaves two rare cases (10a K21): a keyframe from before the block that arrives late is shown, and a restart keyframe that arrives before `normal` is lost, after which a still screen stays black until the host has a new frame to encode (the host answers a keyframe request only with a captured frame, `crates/engine/src/media/host.rs`) | U1 CI and review, 2026-11-27 | **Open: the owner decides.** Recommended, as its own small task: `hstate normal` carries an optional marker of the first frame after the block (capability-gated, old peers unaffected), and the host answers a keyframe request on a still screen by encoding its last frame again |
+| F4 | **The decoder picks the first hardware MFT whatever its adapter.** `enumerate_decoder` (`crates/codec/src/decode.rs:585`) activates the first `MFTEnumEx` result, as the encoder did before `e0f9274`, and does not try the others or fall back to software when that one fails to configure. On a multi-GPU viewer a vendor decoder of the other GPU could be chosen. Not reported broken: on NVIDIA no hardware decoder MFT enumerates and Microsoft's decoder is used (checklists/I5.md) | Encoder fix, 2026-12-16 | **Open: the owner decides** whether to apply the encoder's adapter matching to the decoder as its own small task (recommended) |
