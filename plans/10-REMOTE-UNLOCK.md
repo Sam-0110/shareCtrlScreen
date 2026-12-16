@@ -22,7 +22,7 @@ in §8 as device-only and is answered by the U3.0 spike or a phase checklist.
 | S | This plan + structure ([10a](10a-STRUCTURE-AND-FLOWS.md)), adversarial review folded in, Microsoft references read | **in progress**: plan and 10a written, review folded in (§7), Microsoft references read and folded in (§8, §9). Open: the owner's answers to D3, D7 and D8 (§5) |
 | U1 | The viewer is told what the host's screen is doing | **complete** (`b6053f0`; review fixes `61cc9b1`, `832fe60`; CI fixes `5b1021a`, `9ae8e4a`, `26b4207`, `fce6796`; reviewed independently in two rounds, the keyframe rule in a third; CI green on Windows, macOS and Linux at `fce6796`), **device-pending**: [checklists/UNLOCK-U1.md](checklists/UNLOCK-U1.md). Nothing of it has run on a Windows device; known gap: §10 F3. As built: §4 U1 |
 | U2 | Service: session events; a sign-in no longer waits out the launch delay | **complete** (`b7d4787`, review fixes `0c31f97`; reviewed independently; CI green on Windows, macOS and Linux at `7884dd6`), **device-pending**: [checklists/UNLOCK-U2.md](checklists/UNLOCK-U2.md). The Windows half has run in CI's tests only, never as a service on a device. As built: §4 U2 |
-| U3 | The agent: the lock screen of a signed-in user | **U3.0 spike in progress** (`native/spikes/unlock-probe`, `3788d53`; built in CI, `73dacfb`): run 1 on one PC answered items 4–7 and part of 2 and 3, not item 1 (§4 U3.0, Run 1); probe v2 for run 2 is built, **device run 2 pending**: [checklists/UNLOCK-U3.0.md](checklists/UNLOCK-U3.0.md). Nothing of U3.1–U3.3 is built; they wait for the answers. As built: §4 U3.0 |
+| U3 | The agent: the lock screen of a signed-in user | **U3.0 spike in progress** (`native/spikes/unlock-probe`, `3788d53`; built in CI, `73dacfb`): run 1 on one PC answered items 4–7 and part of 2 and 3, not item 1 (§4 U3.0, Run 1); probe v2 for run 2 is built (`4ab6f01`), **device run 2 pending**: [checklists/UNLOCK-U3.0.md](checklists/UNLOCK-U3.0.md). Nothing of U3.1–U3.3 is built; they wait for the answers. As built: §4 U3.0 |
 | U4 | Ctrl+Alt+Del and Lock | not started |
 | U5 | UAC prompts | not started |
 | S6 | Structure and review for the sign-in screen | not started |
@@ -442,7 +442,7 @@ agent that does nothing.
       during its test and typed the marker and Enter into the signed-in desktop. In the second
       lock the marker was typed while `Winlogon` had input; what it did is not known yet.
     - Item 8: not exercised.
-  - **v2 of the probe**, for run 2: re-reads the lock state before every input step and stops
+  - **v2 of the probe** (`4ab6f01`), for run 2: re-reads the lock state before every input step and stops
     when unlocked; starts the test 5 s after the lock and presses Space on the curtain, then
     waits for the password screen and types nothing if it does not come; becomes per-monitor
     DPI aware v2 first and logs the adapters; recovers capture in rungs (same device, then a
