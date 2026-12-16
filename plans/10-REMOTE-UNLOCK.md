@@ -19,10 +19,10 @@ in §8 as device-only and is answered by the U3.0 spike or a phase checklist.
 
 | Step | What | Status |
 |---|---|---|
-| S | This plan + structure ([10a](10a-STRUCTURE-AND-FLOWS.md)), adversarial review folded in, Microsoft references read | **in progress**: plan and 10a written, review folded in (§7), Microsoft references read and folded in (§8, §9). Open: the owner's answers to D3, D7 and D8 (§5) |
+| S | This plan + structure ([10a](10a-STRUCTURE-AND-FLOWS.md)), adversarial review folded in, Microsoft references read | **in progress**: plan and 10a written, review folded in (§7), Microsoft references read and folded in (§8, §9); 10a revised after U3.0 and its second adversarial review (2026-12-16, 18 findings) folded in (10a §9). Open: the owner's answers to D3, D7 and D8 (§5; D8 now also covers the lock-screen curtain) and to follow-ups F1, F3–F6 (§10) |
 | U1 | The viewer is told what the host's screen is doing | **complete** (`b6053f0`; review fixes `61cc9b1`, `832fe60`; CI fixes `5b1021a`, `9ae8e4a`, `26b4207`, `fce6796`; reviewed independently in two rounds, the keyframe rule in a third; CI green on Windows, macOS and Linux at `fce6796`), **device-pending**: [checklists/UNLOCK-U1.md](checklists/UNLOCK-U1.md). Nothing of it has run on a Windows device; known gap: §10 F3. As built: §4 U1 |
 | U2 | Service: session events; a sign-in no longer waits out the launch delay | **complete** (`b7d4787`, review fixes `0c31f97`; reviewed independently; CI green on Windows, macOS and Linux at `7884dd6`), **device-pending**: [checklists/UNLOCK-U2.md](checklists/UNLOCK-U2.md). The Windows half has run in CI's tests only, never as a service on a device. As built: §4 U2 |
-| U3 | The agent: the lock screen of a signed-in user | **U3.0 spike in progress** (`native/spikes/unlock-probe`, `3788d53`; built in CI, `73dacfb`): runs 1–3 on one PC (§4 U3.0): **a SYSTEM process in the session unlocked the PC by typing the password** (item 1, yes); SYSTEM captures `Winlogon` with a new device per desktop switch; items 2 and 4–7 answered. **Open:** the display off (item 3) and the secure screen saver (item 8). 10a is revised for the findings (curtain on `Default`, settle window, a device per desktop, refused input, the pipe's session check) and awaits its adversarial review; U3.0 items 9 and 10 (the shipped host on the curtain and after a lock) are open and need only the host's `app.log`: [checklists/UNLOCK-U3.0.md](checklists/UNLOCK-U3.0.md). Nothing of U3.1–U3.3 is built; they wait for the answers. As built: §4 U3.0 |
+| U3 | The agent: the lock screen of a signed-in user | **U3.0 spike in progress** (`native/spikes/unlock-probe`, `3788d53`; built in CI, `73dacfb`): runs 1–3 on one PC (§4 U3.0): **a SYSTEM process in the session unlocked the PC by typing the password** (item 1, yes); SYSTEM captures `Winlogon` with a new device per desktop switch; items 4–7 answered, item 2 answered for a SYSTEM process (the host's own encoder on a locked machine is checked in U3's checklist); the hardware encoder's failure on this PC was a bug of ours, fixed (`e0f9274`). **Open:** the display off (item 3) and the secure screen saver (item 8). 10a is revised for the findings (curtain on `Default`, settle window, a device per desktop, refused input, the pipe's session check), and its adversarial review (18 findings, 3 blockers, all accepted) is folded in (10a §9); U3.0 items 9 and 10 (the shipped host on the curtain and after a lock) are open and need only the host's `app.log`: [checklists/UNLOCK-U3.0.md](checklists/UNLOCK-U3.0.md). Nothing of U3.1–U3.3 is built; they wait for the answers. As built: §4 U3.0 |
 | U4 | Ctrl+Alt+Del and Lock | not started |
 | U5 | UAC prompts | not started |
 | S6 | Structure and review for the sign-in screen | not started |
@@ -530,7 +530,7 @@ agent that does nothing.
   - **U3.0 outcome:** items 1, 4, 5, 6 and 7 are answered on one PC; item 3 is answered for the
     screen on, with the change below; item 2 holds the software path on this PC; the display-off
     case (item 3) and the secure screen saver (item 8) are not yet seen. Four findings change
-    10a before U3.1 is built (10a revised 2026-12-16; its adversarial review is pending): a new device
+    10a before U3.1 is built (10a revised 2026-12-16 and reviewed, 10a §9): a new device
     and encoder on each desktop switch (run 2, item 3); the locked session is mostly on
     `Default` (run 1, item 5); the pipe needs its explicit SYSTEM owner (run 1, item 6);
     `SendInput` from the wrong desktop fails loudly with `ERROR_ACCESS_DENIED` (item 4), which
@@ -539,19 +539,36 @@ agent that does nothing.
   the agent can create a device per desktop (10a §3.5, K22); the `input` crate's keyboard hook
   moves behind a feature the agent does not enable; the handle leak in
   `InputDesktopFollower::follow` (`crates/elevation/src/desktop.rs:58`) is fixed.
-- U3.1b (a fix to the shipped host, ships on its own with the W8 checklist re-run) Two places
-  where `capture` breaks Microsoft's documented rules, found while reading U3.0's results:
+- U3.1b (a fix to the shipped host, ships on its own with the W8 checklist re-run)
   `Duplicator::reinit` (`crates/capture/src/lib.rs:333`) creates the new duplication before the
-  lost one is released (after `DXGI_ERROR_ACCESS_LOST` "the application must release the
-  IDXGIOutputDuplication interface and create a new" one; "already duplicating this desktop
-  output" is an `E_INVALIDARG` cause), and `create_device` (`lib.rs:345`) always uses the
-  default adapter although the device "must be created from the adapter to which the output is
-  connected", so a monitor on a second GPU cannot be captured. U3.0 item 10 says how much the
-  first one costs today; the fix is right either way.
-- U3.2 The pipe (`agent-ipc`, `elevation::pipe`), the agent's launch and supervision.
+  lost one is released, which breaks Microsoft's rule (after `DXGI_ERROR_ACCESS_LOST` "the
+  application must release the IDXGIOutputDuplication interface and create a new" one; "already
+  duplicating this desktop output" is an `E_INVALIDARG` cause). U3.1b releases first. U3.0 item
+  10 says how much the current order costs today and, if the host's device itself does not
+  recover, whether U3.1b also takes 10a §4.1's fallback (a new device, and the engine rebuilding
+  the encoder on it). *Corrected by the review (10a §9 item 8):* the revision also claimed that
+  `create_device` uses "the default adapter" and so cannot capture a monitor on a second GPU. In
+  fact every path uses adapter 0 consistently (`displays.rs` lists only `EnumAdapters1(0)`'s
+  outputs, `adapters.rs:309` duplicates on adapter 0, and `D3D11CreateDevice(NULL)` uses that
+  same first adapter), so device and output always match; monitors on a second GPU are never
+  listed at all. That is a missing feature, not a bug of this path: §10 F6.
+- U3.1c (no behaviour change) The injector reports what `SendInput` inserted (today
+  `crates/input/src/lib.rs:100` and `:218` ignore it) and the held-key ledger and the forwarding
+  seam move into `platform-windows` behind today's single route (10a §3.8), so U3.3 adds a
+  route and not a refactor.
+- U3.2 The pipe (`agent-ipc`, `elevation::pipe`), the agent's launch and supervision. Its
+  checklist repeats U3.0's pipe checks with the production flags (10a §9 item 16) and checks
+  `--stop-service` ending a leftover agent (SeDebugPrivilege, 10a §3.7).
 - U3.3 The agent's capture and input **while the session is locked**, with the settle window,
   a device per desktop and refused input handled (10a §3.5, K22–K24); the wrapper and the
   forwarding injector; the held-key ledger; `hstate secure`; the setting.
+- **Gates.** U3.0 items 9 and 10 (the shipped host's `app.log` across a lock) are answered
+  before U3.1b and U3.3 are built; item 8 (the secure screen saver) before U3.3, with its row of
+  10a §3.5. U3.1 and U3.2 do not wait.
+- **Branches.** U3.1, U3.1b and U3.1c change nothing a user sees except U3.1b's fix, so each
+  merges to `main` when its gate passes. U3.2 and U3.3 are built on a feature branch and merge
+  together, so `main` never has an agent that is launched but does nothing, or the other way
+  round.
 - Tests: the wrapper's state machine against a fake agent; framing and limits (oversized,
   truncated, unknown, wrong version, out of state); attachment ids and late answers; the held-key
   ledger across source changes; the engine loopback with a mock that changes source.
@@ -559,7 +576,8 @@ agent that does nothing.
   the password or PIN, arrive on the desktop, in one session without reconnecting; no UAC
   message flashes at the lock or the unlock. The same when connecting to an already locked
   host in password mode, with its display asleep. Win+L from the viewer leaves no key stuck.
-  Clicks land right on a scaled second monitor. A UAC prompt still shows `blocked`. Latency on
+  Clicks land right on a scaled second monitor. A UAC prompt still shows `blocked`, also when it
+  was pending behind the lock (10a §9 item 1). Latency on
   the normal desktop is unchanged against the W8 checklist.
 
 ### U4 — Ctrl+Alt+Del and Lock (S)
@@ -605,7 +623,7 @@ Whole-feature review, the README status table, version bump, release.
 | D5 | Shared memory or shared GPU textures for the agent's frames? | Shared memory (design review, 2026-11-27) |
 | D6 | Is reaching the sign-in screen on by default? | **Open, in S6.** Recommended: off |
 | D7 | UAC prompts: once the agent serves them, any program running as the signed-in user can approve its own elevation on an administrator's account (§3.2). What is the default? | **Open.** Recommended: off until an administrator turns it on for the machine. The alternative, on by default, matches AnyDesk and gives up UAC's protection on every machine that installs ShareCtrlScreen |
-| D8 | Does a **view-only** viewer see the lock screen and UAC prompts? They can show account names, notifications and a password someone reveals while typing locally | **Open.** Recommended: no; a view-only viewer gets `blocked` with the reason |
+| D8 | Does a **view-only** viewer see the lock screen and UAC prompts? They can show account names, notifications and a password someone reveals while typing locally. And the lock-screen curtain (a locked session shown on `Default`: wallpaper, clock, notifications the user allows there; found in U3.0)? | **Open.** Recommended: no for the lock screen and prompts; a view-only viewer gets `blocked` with the reason. For the curtain: yes, as the normal desktop, since the host can already show it today and it shows less than the desktop |
 | D9 | "Lock remote computer" | Kept from the approved outline, offered only by a host in `password` mode (design review, 2026-11-27) |
 
 ## 6. Risks
@@ -751,7 +769,7 @@ named checklist). Builders cite these pages in their modules' `//! ## References
 | 23 | The agent can make itself Per-Monitor-V2 aware without a manifest | **Confirmed**: the call must come "before you call any APIs that depend on the DPI awareness"; `ERROR_ACCESS_DENIED` means it was already set; Windows 10 1703 or later | `W/api/winuser/nf-winuser-setprocessdpiawarenesscontext` | 10a §3.5 start-up |
 | 24 | The lock action reports whether the machine locked | **No.** `LockWorkStation` "executes asynchronously"; success means "the operation has been initiated" | `W/api/winuser/nf-winuser-lockworkstation` | `actr` for `lock` means "requested"; the viewer learns of the lock from `hstate` (10a §5.7) |
 | 25 | After `DXGI_ERROR_ACCESS_LOST` the duplication can be made again on the same device while the lost one is still held | **No.** "In this situation, the application must release the IDXGIOutputDuplication interface and create a new IDXGIOutputDuplication"; `E_INVALIDARG` when "the calling application is already duplicating this desktop output" (read 2026-12-16) | `W/api/dxgi1_2/nf-dxgi1_2-idxgioutputduplication-acquirenextframe`, `W/api/dxgi1_2/nf-dxgi1_2-idxgioutput1-duplicateoutput` | U3.1b fixes `Duplicator::reinit`; the agent releases before it duplicates again (10a K22) |
-| 26 | A duplication's device can be on any adapter | **No.** The device "must be created from the adapter to which the output is connected" (read 2026-12-16) | `W/api/dxgi1_2/nf-dxgi1_2-idxgioutput1-duplicateoutput` | U3.1b creates the device on the output's adapter; the agent does too (10a §3.5) |
+| 26 | A duplication's device can be on any adapter | **No.** The device "must be created from the adapter to which the output is connected" (read 2026-12-16) | `W/api/dxgi1_2/nf-dxgi1_2-idxgioutput1-duplicateoutput` | Holds today: every path uses adapter 0 for both the device and the output (10a §9 item 8). The agent finds the output's adapter by its GDI name (10a §3.5); monitors on another adapter are §10 F6 |
 
 Nothing in this plan counts as working until its device checklist passes (decision #15).
 
@@ -806,3 +824,5 @@ For the owner's open decisions (§5), from the reading:
 | F2 | **`full_session_over_real_webrtc` could fail on the untouched tree** ("surface hidden after the session", `crates/engine/tests/loopback.rs`): the test asserted the surface was hidden the moment both roles were idle, but the hide is queued after that and applied asynchronously. About one suite run in ten on `5e8ac67` in a loaded container | U1 build, 2026-11-27 | **Fixed** in the test (`d4ac638`): it waits for the hide. The engine's order is as designed (U1 review) |
 | F3 | **The viewer cannot tell which video belongs to after a block.** `hstate` and video travel separately, so the viewer does not know which frame is the host's first after a block. U1 uses "the next keyframe", which leaves two rare cases (10a K21): a keyframe from before the block that arrives late is shown, and a restart keyframe that arrives before `normal` is lost, after which a still screen stays black until the host has a new frame to encode (the host answers a keyframe request only with a captured frame, `crates/engine/src/media/host.rs`) | U1 CI and review, 2026-11-27 | **Open: the owner decides.** Recommended, as its own small task: `hstate normal` carries an optional marker of the first frame after the block (capability-gated, old peers unaffected), and the host answers a keyframe request on a still screen by encoding its last frame again |
 | F4 | **The decoder picks the first hardware MFT whatever its adapter.** `enumerate_decoder` (`crates/codec/src/decode.rs:585`) activates the first `MFTEnumEx` result, as the encoder did before `e0f9274`, and does not try the others or fall back to software when that one fails to configure. On a multi-GPU viewer a vendor decoder of the other GPU could be chosen. Not reported broken: on NVIDIA no hardware decoder MFT enumerates and Microsoft's decoder is used (checklists/I5.md) | Encoder fix, 2026-12-16 | **Open: the owner decides** whether to apply the encoder's adapter matching to the decoder as its own small task (recommended) |
+| F5 | **A monitor switch to a monitor a pop-out shows opens a second capture of that output before closing the pop-out.** The new main capture is created at `crates/engine/src/media/host.rs:706` and the pop-out closed only at `:747`. Windows allows a process one duplication of an output, so on the normal desktop the new capture can fail and fall back; on the lock screen the agent refuses the second attachment (`TooMany`, 10a §3.4) | 10a review, 2026-12-16 (item 6) | **Open: the owner decides.** Recommended, as its own small task before U3.3: close the pop-out first, then open the main capture |
+| F6 | **Monitors on a second GPU are never listed or captured.** `displays.rs` enumerates only `EnumAdapters1(0)`'s outputs and capture always duplicates on adapter 0, so on a PC whose monitors hang off two adapters, those of the second are missing from the monitor list | 10a review, 2026-12-16 (item 8) | **Open: the owner decides** whether to plan it as its own feature (listing per adapter, a device per adapter, the encoder on that device) |
