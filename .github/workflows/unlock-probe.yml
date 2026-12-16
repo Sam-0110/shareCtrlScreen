@@ -15,6 +15,7 @@ on:
       - "native/spikes/unlock-probe/**"
       - "native/crates/capture/**"
       - "native/crates/codec/**"
+      - "native/crates/elevation/**"
       - ".github/workflows/unlock-probe.yml"
   workflow_dispatch:
 
