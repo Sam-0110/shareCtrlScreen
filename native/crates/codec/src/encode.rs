@@ -80,6 +80,8 @@ pub struct Encoder {
     transform: IMFTransform,
     /// Some for async (hardware) MFTs; sync software MFTs have no generator.
     events: Option<IMFMediaEventGenerator>,
+    /// Waits for `events` with a deadline (never blocks forever).
+    waiter: crate::event_wait::EventWaiter,
     codec_api: Option<ICodecAPI>,
     input_id: u32,
     output_id: u32,
@@ -206,6 +208,7 @@ impl Encoder {
         Ok(Self {
             transform,
             events,
+            waiter: crate::event_wait::EventWaiter::new(),
             codec_api,
             input_id,
             output_id,
@@ -274,15 +277,21 @@ impl Encoder {
         let mut fed = false;
         // Pump events until the encoder has consumed the input and drained the
         // output it wants to emit for it. HW MFTs are event-driven, so we react
-        // to the generator rather than blindly calling ProcessOutput.
+        // to the generator rather than blindly calling ProcessOutput. Every
+        // wait is bounded: a wedged encoder is reported, never waited on
+        // forever (see `event_wait`).
+        let deadline = std::time::Instant::now() + crate::event_wait::ENCODE_STALL;
         loop {
-            // SAFETY: valid event generator. Flag 0 blocks until the next event
-            // (NeedInput → HaveOutput) — correct for the low-latency 1:1 pump.
-            let event = unsafe {
-                self.events
-                    .as_ref()
-                    .expect("async pump requires event generator")
-                    .GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))?
+            let events = self
+                .events
+                .clone()
+                .expect("async pump requires event generator");
+            let Some(event) = self.waiter.next(&events, deadline)? else {
+                tracing::warn!(
+                    "encoder: no event from the hardware encoder for {} ms (fed={fed})",
+                    crate::event_wait::ENCODE_STALL.as_millis()
+                );
+                return Err(Error::Stalled(crate::event_wait::ENCODE_STALL));
             };
             // GetType yields the raw MediaEventType; compare against the MFT
             // event constants by value (bare idents in `match` would bind, not
@@ -525,6 +534,20 @@ impl Encoder {
             keyframe,
             timestamp,
         }))
+    }
+}
+
+impl Drop for Encoder {
+    /// An async MFT must be shut down when the client is done with it
+    /// (`IMFShutdown`); this also cancels an event request still outstanding
+    /// after a stall, so the encoder is not kept alive waiting on it.
+    fn drop(&mut self) {
+        if self.events.is_some() {
+            if let Ok(shutdown) = self.transform.cast::<IMFShutdown>() {
+                // SAFETY: last use of the transform by this client.
+                let _ = unsafe { shutdown.Shutdown() };
+            }
+        }
     }
 }
 

@@ -18,6 +18,7 @@
 mod convert;
 pub mod decode;
 pub mod encode;
+mod event_wait;
 mod variant;
 
 pub use decode::{DecodedFrame, Decoder};
@@ -84,6 +85,10 @@ pub enum Error {
     NoDecoder(Codec),
     #[error("encoder produced no output for this input")]
     NeedMoreInput,
+    /// The hardware encoder raised no event for this long: it is wedged. The
+    /// caller should rebuild it (the host media loop does, after a few).
+    #[error("the hardware encoder stopped responding ({} ms without an event)", .0.as_millis())]
+    Stalled(std::time::Duration),
 }
 
 #[cfg(test)]

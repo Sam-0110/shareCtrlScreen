@@ -2804,3 +2804,48 @@ async fn a_popout_speaks_for_the_host_while_the_main_stream_is_paused() {
     eventually("the pop-out is shown again", t, || pop.state().visible).await;
     assert_eq!(host_screens(&viewer), [NORMAL, BLOCKED, NORMAL]);
 }
+
+/// W11: a hardware encoder that wedges (every encode fails from some frame on)
+/// must not leave the viewer staring at a frozen picture: after a few failures
+/// in a row the host rebuilds its encoder, and video resumes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wedged_encoder_is_rebuilt_and_video_resumes() {
+    let relay = start_relay().await;
+    let host = start_peer_with("wedge-host", &relay, |p| {
+        p.codecs.wedge_first_encoder_after = Some(15);
+    });
+    let viewer = start_peer("wedge-viewer", &relay);
+    let t = Duration::from_secs(15);
+    eventually("both registered", t, || {
+        host.engine.server_connected() && viewer.engine.server_connected()
+    })
+    .await;
+    viewer.open(&host.uuid);
+
+    // The first encoder delivers 15 frames, then fails on every frame. A
+    // frame CAPTURED well after that (its stamp is the capture frame number;
+    // re-presenting the last frame for a cursor move repeats an old stamp)
+    // means a second encoder took over.
+    eventually(
+        "video resumes past the wedge",
+        Duration::from_secs(20),
+        || {
+            viewer
+                .platform
+                .surface
+                .state()
+                .presented
+                .iter()
+                .any(|p| p.stamp.is_some_and(|n| n > 45))
+        },
+    )
+    .await;
+    assert!(
+        host.platform
+            .codecs
+            .encoders_built
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= 2,
+        "the host rebuilt its encoder"
+    );
+}

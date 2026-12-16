@@ -649,6 +649,12 @@ pub(crate) fn host_media_loop(
     }
     // A viewer size the encoder refused — don't retry it every frame.
     let mut rejected_size: Option<(u32, u32)> = None;
+    // Encode failures in a row, and when the encoder was last rebuilt because
+    // of them. A hardware encoder that wedges (it reports `Stalled` after
+    // ~500 ms, see `codec::event_wait`) or keeps failing never recovers by
+    // itself; a fresh one usually works.
+    let mut encode_failures: u32 = 0;
+    let mut last_encoder_rebuild: Option<std::time::Instant> = None;
     let mut sent: u64 = 0;
     let mut last_frame_at = std::time::Instant::now();
     // When capture is down (reinit keeps failing because the input desktop is
@@ -953,6 +959,7 @@ pub(crate) fn host_media_loop(
                 // BGRA→NV12 + encode happen inside the encoder path (§5b).
                 match encoder.encode(&frame.frame) {
                     Ok(units) => {
+                        encode_failures = 0;
                         for u in units {
                             sent += 1;
                             #[cfg(feature = "test-hooks")]
@@ -987,7 +994,38 @@ pub(crate) fn host_media_loop(
                             let _ = frame_tx.send((slot, data, u.keyframe));
                         }
                     }
-                    Err(e) => tracing::warn!("encode error: {e}"),
+                    Err(e) => {
+                        tracing::warn!("encode error: {e}");
+                        encode_failures += 1;
+                        let rebuild_due =
+                            last_encoder_rebuild.is_none_or(|t| t.elapsed() >= ENCODER_REBUILD_GAP);
+                        if encode_failures >= ENCODER_REBUILD_AFTER && rebuild_due {
+                            last_encoder_rebuild = Some(std::time::Instant::now());
+                            encode_failures = 0;
+                            tracing::warn!(
+                                "host: {ENCODER_REBUILD_AFTER} encode failures in a row — \
+                                 rebuilding the encoder ({}x{})",
+                                cfg.width,
+                                cfg.height
+                            );
+                            // Release the frame first: some backends need the
+                            // capture surface back before a new encoder binds
+                            // to the device.
+                            drop(frame);
+                            cap.release();
+                            match codecs.new_encoder(cap.device(), cfg) {
+                                Ok(e) => {
+                                    encoder = e;
+                                    encoder.force_keyframe();
+                                    applied_bitrate = cfg.bitrate_bps;
+                                }
+                                Err(e) => {
+                                    tracing::warn!("host: encoder rebuild failed ({e})")
+                                }
+                            }
+                            continue;
+                        }
+                    }
                 }
                 drop(frame);
                 cap.release();
@@ -1043,6 +1081,12 @@ pub(crate) fn host_media_loop(
     }
     Ok(())
 }
+
+/// Encode failures in a row before the host rebuilds its encoder.
+const ENCODER_REBUILD_AFTER: u32 = 3;
+/// Least time between two such rebuilds, so an encoder that cannot work at
+/// all is not rebuilt in a tight loop.
+const ENCODER_REBUILD_GAP: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The largest `src`-aspect size that fits inside `want`, never upscaling past
 /// `src`, rounded to even dimensions (H.264 chroma is subsampled 2x2 and MFTs

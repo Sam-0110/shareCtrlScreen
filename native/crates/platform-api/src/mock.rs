@@ -17,7 +17,7 @@
 use std::any::Any;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -423,6 +423,8 @@ pub struct MockEncoder {
     cfg: EncoderConfig,
     force_key: bool,
     encoded: u64,
+    /// Fail every encode after this many frames (a wedged hardware encoder).
+    wedge_after: Option<u64>,
 }
 
 impl MockEncoder {
@@ -444,6 +446,9 @@ impl VideoEncoder for MockEncoder {
                 "mock encoder takes CPU frames".into(),
             ));
         };
+        if self.wedge_after.is_some_and(|n| self.encoded >= n) {
+            return Err(CodecError::Backend("mock: encoder wedged".into()));
+        }
         let stamp = read_stamp(plane0.data).unwrap_or(0);
         let key = self.encoded == 0 || std::mem::take(&mut self.force_key);
         self.encoded += 1;
@@ -565,7 +570,14 @@ impl VideoDecoder for MockDecoder {
 
 /// Codec factory over [`MockEncoder`] / [`MockDecoder`]. Advertises H.264 only.
 #[derive(Debug, Default)]
-pub struct MockCodecFactory;
+pub struct MockCodecFactory {
+    /// The FIRST encoder built fails every encode after this many frames,
+    /// like a hardware encoder that wedges; later ones work (a rebuild
+    /// recovers). `None` = never.
+    pub wedge_first_encoder_after: Option<u64>,
+    /// Encoders built so far.
+    pub encoders_built: Arc<AtomicU64>,
+}
 
 impl CodecFactory for MockCodecFactory {
     fn host_encodable(&self) -> Vec<Codec> {
@@ -582,10 +594,16 @@ impl CodecFactory for MockCodecFactory {
         if cfg.codec != Codec::H264 {
             return Err(CodecError::NoEncoder(cfg.codec));
         }
+        let first = self.encoders_built.fetch_add(1, Ordering::SeqCst) == 0;
         Ok(Box::new(MockEncoder {
             cfg,
             force_key: false,
             encoded: 0,
+            wedge_after: if first {
+                self.wedge_first_encoder_after
+            } else {
+                None
+            },
         }))
     }
     fn new_decoder(
@@ -1112,7 +1130,8 @@ pub struct MockPlatform {
     /// Limits [`MockCaptureConfig::outage`] to captures of this display id
     /// (`"mock-0"` or one of `extra_displays`); `None`: every capture.
     pub outage_on: Option<String>,
-    codecs: MockCodecFactory,
+    /// The fake codecs (public so a test can make the encoder wedge).
+    pub codecs: MockCodecFactory,
     secrets: Arc<MockSecretStore>,
 }
 
@@ -1142,7 +1161,7 @@ impl MockPlatform {
             extra_displays: Vec::new(),
             capture_refusals: AtomicU32::new(0),
             outage_on: None,
-            codecs: MockCodecFactory,
+            codecs: MockCodecFactory::default(),
             secrets: Arc::new(MockSecretStore),
         }
     }
@@ -1419,7 +1438,7 @@ mod tests {
 
     #[test]
     fn mock_codec_roundtrips_stamps_and_gates_on_keyframes() {
-        let f = MockCodecFactory;
+        let f = MockCodecFactory::default();
         let mut enc = f.new_encoder(None, EncoderConfig::default()).unwrap();
         let mut dec = f.new_decoder(None, Codec::H264, 2, 2).unwrap();
         let mut px = vec![0u8; 8 * 2 * 4];
@@ -1467,7 +1486,7 @@ mod tests {
 
     #[test]
     fn encoder_output_tracks_bitrate() {
-        let f = MockCodecFactory;
+        let f = MockCodecFactory::default();
         let cfg = EncoderConfig {
             bitrate_bps: 2_400_000,
             fps_num: 30,
@@ -1490,7 +1509,7 @@ mod tests {
 
     #[test]
     fn decoder_rejects_garbage() {
-        let mut dec = MockCodecFactory
+        let mut dec = MockCodecFactory::default()
             .new_decoder(None, Codec::H264, 2, 2)
             .unwrap();
         assert!(dec

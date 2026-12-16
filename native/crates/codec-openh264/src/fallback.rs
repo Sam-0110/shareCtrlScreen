@@ -231,7 +231,7 @@ mod tests {
         ) -> Result<Box<dyn VideoEncoder>, CodecError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if self.works {
-                MockCodecFactory.new_encoder(device, cfg)
+                MockCodecFactory::default().new_encoder(device, cfg)
             } else {
                 Err(CodecError::NoEncoder(cfg.codec))
             }
@@ -245,7 +245,7 @@ mod tests {
         ) -> Result<Box<dyn VideoDecoder>, CodecError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if self.works {
-                MockCodecFactory.new_decoder(device, codec, w, h)
+                MockCodecFactory::default().new_decoder(device, codec, w, h)
             } else {
                 Err(CodecError::NoDecoder(codec))
             }

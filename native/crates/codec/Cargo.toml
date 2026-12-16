@@ -13,6 +13,11 @@ workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
+# The `implement` macro (a COM callback for `BeginGetEvent`, see
+# `event_wait.rs`) expands to paths in `windows_core`.
+[target.'cfg(windows)'.dependencies.windows-core]
+workspace = true
+
 [target.'cfg(windows)'.dependencies.windows]
 workspace = true
 features = [

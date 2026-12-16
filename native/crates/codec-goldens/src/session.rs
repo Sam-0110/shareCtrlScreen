@@ -148,7 +148,7 @@ mod tests {
 
     #[test]
     fn the_script_forces_a_keyframe_half_way() {
-        let codecs = MockCodecFactory;
+        let codecs = MockCodecFactory::default();
         let mut enc = codecs
             .new_encoder(
                 None,
