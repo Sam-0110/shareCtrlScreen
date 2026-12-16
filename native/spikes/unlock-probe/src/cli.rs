@@ -18,6 +18,9 @@ usage:
   unlock-probe pipe-client
       From the signed-in user's normal console while the probe runs: opens the agent's
       pipe the way the host would and prints what Windows says about its server.
+  unlock-probe capture-test
+      From the signed-in user's normal console: the agent's capture and encoder, run as
+      you for 3 seconds, to compare with what the agent gets as SYSTEM.
   unlock-probe service ... / unlock-probe agent ...
       Started by the probe itself; not for use by hand.";
 
@@ -76,6 +79,7 @@ pub enum Command {
     Service(Options),
     Agent(Options),
     PipeClient,
+    CaptureTest,
 }
 
 pub fn parse(args: &[String]) -> Result<Command, String> {
@@ -89,6 +93,8 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "agent" => parse_options(rest).map(Command::Agent),
         "pipe-client" if rest.is_empty() => Ok(Command::PipeClient),
         "pipe-client" => Err("pipe-client takes no options".to_owned()),
+        "capture-test" if rest.is_empty() => Ok(Command::CaptureTest),
+        "capture-test" => Err("capture-test takes no options".to_owned()),
         other => Err(format!("unknown command '{other}'")),
     }
 }

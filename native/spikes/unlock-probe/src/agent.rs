@@ -1,21 +1,23 @@
 //! `agent`: SYSTEM, in the signed-in user's session — where plans/10a puts the
-//! real agent. Three threads:
+//! real agent. Its threads:
 //!
 //! * **watch** (the main thread): polls the input desktop every 10 ms and the
 //!   session's lock state every 50 ms and logs every change (U3.0 items 5, 8);
 //!   starts the input test once per lock.
-//! * **media**: follows the input desktop, keeps one Desktop Duplication and one
-//!   encoder on one D3D11 device across desktop switches (the shape U3.1 gives
-//!   the host), creates a second encoder on every switch, and logs what each does
-//!   (items 2, 3). Saves snapshots.
-//! * **input test** (one per lock, while the session is locked): `SendInput`
-//!   from a thread on `Default` and from one on the input desktop, then types the
-//!   marker and, unless `--no-enter`, presses Enter (items 1, 4).
+//! * **media** (`media.rs`): capture and encode across desktop switches (items 2,
+//!   3); replaced by a new thread when frames do not come back otherwise.
+//! * **input test** (one per lock, only while the session is locked): items 1, 4.
+//! * **pipe** (`pipe.rs`): item 6.
 //!
-//! The pipe of item 6 is served by a fourth thread (`pipe.rs`).
+//! What the first device run changed here: while locked, the input desktop was
+//! `Winlogon` only briefly; the lock-screen picture was on `Default`, and
+//! `Winlogon` came back only when the password or PIN screen appeared. So the
+//! input test starts once the session has been locked for a few seconds,
+//! whichever desktop has input, and logs whether an injected Space brings up
+//! the password screen. And it typed into the user's desktop after a quick
+//! unlock: now it checks before every step that the session is still locked.
 //!
 //! ## References
-//! - Desktop Duplication: <https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/desktop-dup-api>
 //! - SendInput (returns the number of events inserted; "neither GetLastError nor
 //!   the return value will indicate the failure was caused by UIPI blocking"):
 //!   <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput>
@@ -25,21 +27,16 @@
 //!   <https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-mouseinput>
 //! - Keyboard scan codes, set 1 (the codes the host injects):
 //!   <https://learn.microsoft.com/en-us/windows/win32/inputdev/about-keyboard-input#scan-codes>
-//! - CoInitializeEx: <https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializeex>
 //! - GetUserNameW: <https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getusernamew>
 
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use capture::Duplicator;
-use codec::{Codec, Encoder, EncoderConfig};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{GetLastError, POINT};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::WindowsProgramming::GetUserNameW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
@@ -48,29 +45,37 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
-use crate::bmp::LastFrame;
 use crate::cli::Options;
 use crate::log;
-use crate::pipe;
+use crate::media::{self, Carry, Exit};
 use crate::win::{
     input_desktop_name, lock_state, os_version, own_session, LockState, ThreadDesktop,
 };
+use crate::{gpu, pipe};
 
 /// Set-1 scan codes for Space, Enter and Backspace.
 const SC_SPACE: u16 = 0x39;
 const SC_ENTER: u16 = 0x1C;
 const SC_BACKSPACE: u16 = 0x0E;
 
+/// How long the session must have been locked before the input test starts.
+const LOCKED_FOR: Duration = Duration::from_secs(5);
+/// How long the input test waits for the password screen after a Space.
+const WINLOGON_WAIT: Duration = Duration::from_secs(5);
+
 pub fn run(opts: &Options) -> Result<(), String> {
     let dir = opts.require_dir()?;
     log::init(&dir.join("agent.log"))?;
+    // Before any device or duplication exists, as the app's manifest does it.
+    let dpi = gpu::per_monitor_dpi();
     let session = own_session().ok_or("cannot read this process's session")?;
     log!(
-        "agent running as {} in session {session}, pid {}; {}",
+        "agent running as {} in session {session}, pid {}; {}; {dpi}",
         user_name(),
         std::process::id(),
         os_version()
     );
+    log!("graphics:\n{}", gpu::adapters());
     match input_desktop_name() {
         Ok(n) => log!(
             "input desktop at start: {n}; lock state at start: {}",
@@ -102,17 +107,59 @@ pub fn run(opts: &Options) -> Result<(), String> {
 
     let stop = Arc::new(AtomicBool::new(false));
     let (snap_tx, snap_rx) = mpsc::channel::<String>();
-    let media = {
+    let supervisor = {
         let stop = stop.clone();
-        let dir = dir.clone();
-        spawn("media", move || media(&dir, &snap_rx, &stop))?
+        spawn("media-supervisor", move || {
+            supervise_media(&dir, snap_rx, &stop)
+        })?
     };
 
     watch(opts, session, &snap_tx);
     stop.store(true, Ordering::Release);
-    let _ = media.join();
+    let _ = supervisor.join();
     log!("agent done");
     Ok(())
+}
+
+/// Runs media threads one after another: rung C of `media.rs` ends a thread,
+/// and a new one starts with what the old one carried.
+fn supervise_media(dir: &std::path::Path, snaps: mpsc::Receiver<String>, stop: &Arc<AtomicBool>) {
+    let mut carry = Carry {
+        snaps,
+        switches: 0,
+        snap_seq: 0,
+        thread_no: 1,
+    };
+    loop {
+        let (d, s) = (dir.to_owned(), stop.clone());
+        let name = format!("media-{}", carry.thread_no);
+        let handle = match std::thread::Builder::new()
+            .name(name)
+            .spawn(move || media::run(&d, carry, &s))
+        {
+            Ok(h) => h,
+            Err(e) => {
+                log!("cannot start a media thread: {e}");
+                return;
+            }
+        };
+        match handle.join() {
+            Ok(Exit::Stopped) => return,
+            Ok(Exit::NewThread(mut c)) => {
+                c.thread_no += 1;
+                carry = c;
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                // A new thread every few seconds at most, whatever happens.
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            Err(_) => {
+                log!("a media thread panicked; capture ends");
+                return;
+            }
+        }
+    }
 }
 
 fn spawn<F: FnOnce() + Send + 'static>(name: &str, f: F) -> Result<JoinHandle<()>, String> {
@@ -138,7 +185,7 @@ fn watch(opts: &Options, session: u32, snap: &Sender<String>) {
     let deadline = Instant::now() + Duration::from_secs(u64::from(opts.minutes) * 60 + 60);
     let mut desktop: Result<String, String> = Err("<not read yet>".to_owned());
     let mut lock = lock_state(session);
-    let mut winlogon_since: Option<Instant> = None;
+    let mut locked_since: Option<Instant> = (lock == LockState::Locked).then(Instant::now);
     let mut tested_this_lock = false;
     let mut attempts = 0u32;
     let mut test: Option<JoinHandle<()>> = None;
@@ -155,11 +202,6 @@ fn watch(opts: &Options, session: u32, snap: &Sender<String>) {
             );
             desktop = now;
         }
-        if desktop.as_deref() == Ok("Winlogon") {
-            winlogon_since.get_or_insert_with(Instant::now);
-        } else {
-            winlogon_since = None;
-        }
 
         if tick.is_multiple_of(5) {
             let l = lock_state(session);
@@ -168,7 +210,10 @@ fn watch(opts: &Options, session: u32, snap: &Sender<String>) {
                     "U3.0 item 5: lock state {lock} -> {l}; input desktop now: {}",
                     show(&desktop)
                 );
-                if l == LockState::Unlocked {
+                if l == LockState::Locked {
+                    locked_since = Some(Instant::now());
+                } else {
+                    locked_since = None;
                     tested_this_lock = false;
                 }
                 lock = l;
@@ -176,22 +221,17 @@ fn watch(opts: &Options, session: u32, snap: &Sender<String>) {
         }
 
         let idle = test.as_ref().is_none_or(JoinHandle::is_finished);
-        let settled = winlogon_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(3));
-        // Only on the lock screen: a UAC prompt is also on Winlogon, and a
-        // Space there would press its focused button.
-        if idle
-            && settled
-            && lock == LockState::Locked
-            && !tested_this_lock
-            && attempts < opts.attempts
-        {
+        let settled = locked_since.is_some_and(|t| t.elapsed() >= LOCKED_FOR);
+        // Only while locked: a UAC prompt in an unlocked session is also on
+        // Winlogon, and a Space there would press its focused button.
+        if idle && settled && !tested_this_lock && attempts < opts.attempts {
             tested_this_lock = true;
             attempts += 1;
             let attempt = attempts;
             let unicode = attempt.is_multiple_of(2);
             let (marker, enter, snap) = (opts.marker.clone(), opts.enter, snap.clone());
             match spawn("input-test", move || {
-                input_test(attempt, unicode, &marker, enter, &snap)
+                input_test(attempt, session, unicode, &marker, enter, &snap)
             }) {
                 Ok(h) => test = Some(h),
                 Err(e) => log!("{e}"),
@@ -215,13 +255,34 @@ fn show(r: &Result<String, String>) -> String {
 
 // ----------------------------------------------------------- input test ----
 
-fn input_test(attempt: u32, unicode: bool, marker: &str, enter: bool, snap: &Sender<String>) {
+fn input_test(
+    attempt: u32,
+    session: u32,
+    unicode: bool,
+    marker: &str,
+    enter: bool,
+    snap: &Sender<String>,
+) {
     let shot = |label: &str| {
         let _ = snap.send(format!("lock{attempt}-{label}"));
     };
     let pause = |ms: u64| std::thread::sleep(Duration::from_millis(ms));
+    // INVARIANT: nothing is sent unless the session is locked right before.
+    // The first run typed the marker and Enter into the user's desktop after
+    // the user unlocked during the test. A window of a few microseconds between
+    // this check and the send remains; the steps are seconds apart.
+    let still_locked = |step: &str| {
+        let l = lock_state(session);
+        if l == LockState::Locked {
+            true
+        } else {
+            log!("input test {attempt} stopped before {step}: the session is {l}; nothing more is sent");
+            false
+        }
+    };
+    let input = input_desktop_name().unwrap_or_else(|e| format!("<unreadable: {e}>"));
     log!(
-        "input test {attempt} starts (typing with {}); snapshots lock{attempt}-*",
+        "input test {attempt} starts on input desktop {input} (typing with {}); snapshots lock{attempt}-*",
         if unicode {
             "KEYEVENTF_UNICODE"
         } else {
@@ -230,43 +291,79 @@ fn input_test(attempt: u32, unicode: bool, marker: &str, enter: bool, snap: &Sen
     );
     shot("1-start");
 
-    // U3.0 item 4, first half: from a thread attached to Default, which does not
-    // have input now.
-    let from_default = std::thread::Builder::new()
-        .name("input-on-default".to_owned())
-        .spawn(|| {
+    // U3.0 item 4, first half: from a thread on the desktop without input.
+    let other = if input == "Winlogon" {
+        "Default"
+    } else {
+        "Winlogon"
+    };
+    if !still_locked("the Space from the other desktop") {
+        return;
+    }
+    let helper = std::thread::Builder::new()
+        .name("input-on-other".to_owned())
+        .spawn(move || {
             let mut td = ThreadDesktop::default();
-            match td.attach_named("Default") {
-                Ok(()) => log!("U3.0 item 4: helper thread attached to Default"),
-                Err(e) => log!("U3.0 item 4: attaching a helper thread to Default failed: {e}"),
+            match td.attach_named(other) {
+                Ok(()) => log!("U3.0 item 4: helper thread attached to {other}"),
+                Err(e) => log!("U3.0 item 4: attaching a helper thread to {other} failed: {e}"),
             }
             log!(
-                "U3.0 item 4: Space from the thread on Default: {}",
+                "U3.0 item 4: Space from the thread on {other} (no input): {}",
                 send_scancodes(&[SC_SPACE])
             );
         });
-    match from_default {
+    match helper {
         Ok(h) => {
             let _ = h.join();
         }
         Err(e) => log!("U3.0 item 4: cannot start the helper thread: {e}"),
     }
     pause(1500);
-    shot("2-after-space-from-default");
+    shot("2-after-space-from-other-desktop");
 
-    // Second half: this thread on the input desktop.
+    // U3.0 items 1 and 4: Space from a thread on the input desktop. On the
+    // lock-screen picture (Default) this should bring up the password screen
+    // (Winlogon); the watch thread logs the switch with its time.
     let mut td = ThreadDesktop::default();
     match td.follow_input() {
         Ok((name, _)) => log!("U3.0 item 4: input-test thread attached to {name}"),
         Err(e) => log!("U3.0 item 4: attaching to the input desktop failed: {e}"),
     }
+    if !still_locked("the Space from the input desktop") {
+        return;
+    }
+    let sent = Instant::now();
     log!(
-        "U3.0 item 4: Space from the thread on the input desktop: {}",
+        "U3.0 items 1/4: Space from the thread on the input desktop: {}",
         send_scancodes(&[SC_SPACE])
     );
-    pause(1500);
+    let mut now_on = String::new();
+    while sent.elapsed() < WINLOGON_WAIT {
+        now_on = input_desktop_name().unwrap_or_default();
+        if now_on == "Winlogon" {
+            break;
+        }
+        pause(50);
+    }
+    log!(
+        "U3.0 item 1: {} ms after the Space the input desktop is {now_on}",
+        sent.elapsed().as_millis()
+    );
+    pause(1000);
     shot("3-after-space-from-input-desktop");
+    if now_on != "Winlogon" {
+        log!("U3.0 item 1: the password screen did not come up; nothing is typed");
+        return;
+    }
 
+    match td.follow_input() {
+        Ok((name, _)) => log!("U3.0 item 1: input-test thread attached to {name}"),
+        Err(e) => log!("U3.0 item 1: attaching to the password screen failed: {e}"),
+    }
+    if !still_locked("the mouse move") {
+        return;
+    }
     log!(
         "U3.0 item 4: mouse move to the centre of the primary monitor: {}",
         send_mouse_centre()
@@ -278,15 +375,18 @@ fn input_test(attempt: u32, unicode: bool, marker: &str, enter: bool, snap: &Sen
         Err(e) => log!("U3.0 item 4: GetCursorPos failed: {e}"),
     }
 
-    // If the first Space already lifted the lock-screen picture, the second one
-    // went into the box; clear it so the marker is all the box holds (the
-    // optional unlock test of the checklist types a real throwaway password).
+    // A Space may have gone into the box; clear it so the marker is all the
+    // box holds (the optional unlock test types a throwaway password).
+    if !still_locked("the Backspaces") {
+        return;
+    }
     log!(
         "U3.0 item 1: Backspace x4 to clear the box: {}",
         send_scancodes(&[SC_BACKSPACE; 4])
     );
-
-    // U3.0 item 1.
+    if !still_locked("typing the marker") {
+        return;
+    }
     let typed = if unicode {
         send_unicode(marker)
     } else {
@@ -300,9 +400,16 @@ fn input_test(attempt: u32, unicode: bool, marker: &str, enter: bool, snap: &Sen
     pause(1000);
     shot("4-after-typing-marker");
     if enter {
+        if !still_locked("Enter") {
+            return;
+        }
         log!("U3.0 item 1: Enter: {}", send_scancodes(&[SC_ENTER]));
         pause(2500);
         shot("5-after-enter");
+        log!(
+            "U3.0 item 1: after Enter the session is {}",
+            lock_state(session)
+        );
     }
     log!("input test {attempt} done; compare the lock{attempt}-* snapshots");
 }
@@ -395,314 +502,5 @@ fn send(inputs: &[INPUT]) -> String {
             inputs.len(),
             windows::core::Error::from(e.to_hresult())
         ),
-    }
-}
-
-// ---------------------------------------------------------------- media ----
-
-#[derive(Default)]
-struct Stats {
-    frames: u64,
-    pointer_only: u64,
-    timeouts: u64,
-    errors: u64,
-    early_ok: u64,
-    early_bytes: u64,
-    early_keyframes: u64,
-    early_errors: u64,
-}
-
-/// The encoder created on each desktop switch (U3.0 item 2, "can the host
-/// create the hardware encoder with the Winlogon desktop up"): it encodes the
-/// next frames and reports once.
-struct Fresh {
-    encoder: Encoder,
-    desktop: String,
-    left: u32,
-    ok: u32,
-    bytes: u64,
-    first_error: Option<String>,
-}
-
-fn config(dims: (u32, u32)) -> EncoderConfig {
-    EncoderConfig {
-        width: dims.0,
-        height: dims.1,
-        codec: Codec::H264,
-        ..EncoderConfig::default()
-    }
-}
-
-fn media(dir: &Path, snaps: &Receiver<String>, stop: &AtomicBool) {
-    // SAFETY: once, on this thread, before any COM or Media Foundation use.
-    if let Err(e) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
-        log!("CoInitializeEx: {e}");
-    }
-    let snap_dir: PathBuf = dir.join("snapshots");
-    let mut td = ThreadDesktop::default();
-    let mut desktop = String::from("<none>");
-    let mut switches = 0u32;
-    let mut dup: Option<Duplicator> = None;
-    let mut last_create_try: Option<Instant> = None;
-    let mut last_reinit_try: Option<Instant> = None;
-    let mut early: Option<Encoder> = None;
-    let mut fresh: Option<Fresh> = None;
-    let mut last: Option<LastFrame> = None;
-    let mut auto_snap: Option<String> = None;
-    let mut snap_seq = 0u32;
-    let mut stats = Stats::default();
-    let mut stats_at = Instant::now();
-    let mut last_error = String::new();
-    let mut note = |msg: String| {
-        // Repeated errors (a duplication refused every 100 ms) are logged once
-        // per change; the stats line counts them.
-        if msg != last_error {
-            log!("{msg}");
-            last_error = msg;
-        }
-    };
-
-    while !stop.load(Ordering::Acquire) {
-        match td.follow_input() {
-            Ok((name, true)) => {
-                switches += 1;
-                log!("U3.0 item 3: media thread attached to {name} (switch {switches})");
-                desktop = name;
-                auto_snap = Some(format!("switch{switches}-{desktop}"));
-                if let Some(d) = dup.as_mut() {
-                    match d.reinit() {
-                        Ok(()) => log!(
-                            "U3.0 item 3: duplication re-created on {desktop} with the same device: ok, {:?}",
-                            d.dimensions()
-                        ),
-                        Err(e) => log!("U3.0 item 3: re-creating the duplication on {desktop} failed: {e}"),
-                    }
-                    last_reinit_try = Some(Instant::now());
-                    // On a still screen the previous one may not have had its
-                    // 30 frames; it reports what it got.
-                    if let Some(f) = fresh.take() {
-                        report_fresh(&f);
-                    }
-                    fresh = new_fresh(d, &desktop);
-                }
-            }
-            Ok((_, false)) => {}
-            // Usually a desktop switch in progress. Capture goes on where the
-            // thread is; if the thread can never move (SetThreadDesktop refuses a
-            // thread that owns windows or hooks), that is itself a finding.
-            Err(e) => note(format!("following the input desktop failed: {e}")),
-        }
-
-        if dup.is_none() {
-            if last_create_try.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
-                std::thread::sleep(Duration::from_millis(50));
-                continue;
-            }
-            last_create_try = Some(Instant::now());
-            match Duplicator::new(0, 0) {
-                Ok(d) => {
-                    let dims = d.dimensions();
-                    log!("U3.0 item 3: duplication created on {desktop}: {dims:?}");
-                    match Encoder::new(d.device(), config(dims)) {
-                        Ok(e) => {
-                            log!(
-                                "U3.0 item 2: the long-lived encoder was created on {desktop}: {}",
-                                if e.is_hardware() {
-                                    "hardware"
-                                } else {
-                                    "SOFTWARE (hardware failed, see the tracing line above)"
-                                }
-                            );
-                            early = Some(e);
-                        }
-                        Err(e) => log!(
-                            "U3.0 item 2: creating the long-lived encoder on {desktop} failed: {e}"
-                        ),
-                    }
-                    dup = Some(d);
-                    auto_snap.get_or_insert_with(|| format!("start-{desktop}"));
-                }
-                Err(e) => {
-                    note(format!(
-                        "U3.0 item 3: creating the duplication on {desktop} failed: {e}"
-                    ));
-                    continue;
-                }
-            }
-        }
-        let Some(d) = dup.as_mut() else { continue };
-
-        match d.acquire(Duration::from_millis(100)) {
-            Ok(Some(frame)) => {
-                // The acquired surface always holds the whole current desktop
-                // image, also when only the pointer moved, so every frame is
-                // kept: on a still lock screen pointer-only frames may be all
-                // there is, and a snapshot must not show the previous desktop.
-                if let Err(e) =
-                    LastFrame::update(&mut last, d.device(), d.context(), &frame.texture)
-                {
-                    note(format!("keeping a copy of the frame failed: {e}"));
-                }
-                if last.is_some() {
-                    if let Some(label) = auto_snap.take() {
-                        if let Some(l) = last.as_ref() {
-                            snap_seq += 1;
-                            save(l, d, &snap_dir, snap_seq, &label);
-                        }
-                    }
-                }
-                if frame.pointer_only {
-                    stats.pointer_only += 1;
-                } else {
-                    stats.frames += 1;
-                    if let Some(enc) = early.as_mut() {
-                        match enc.encode(&frame.texture) {
-                            Ok(out) => {
-                                stats.early_ok += 1;
-                                for f in out {
-                                    stats.early_bytes += f.data.len() as u64;
-                                    stats.early_keyframes += u64::from(f.keyframe);
-                                }
-                            }
-                            Err(codec::Error::NeedMoreInput) => stats.early_ok += 1,
-                            Err(e) => {
-                                stats.early_errors += 1;
-                                note(format!(
-                                    "U3.0 item 2: the long-lived encoder failed on {desktop}: {e}"
-                                ));
-                            }
-                        }
-                    }
-                    if let Some(f) = fresh.as_mut() {
-                        match f.encoder.encode(&frame.texture) {
-                            Ok(out) => {
-                                f.ok += 1;
-                                f.bytes += out.iter().map(|x| x.data.len() as u64).sum::<u64>();
-                            }
-                            Err(codec::Error::NeedMoreInput) => f.ok += 1,
-                            Err(e) => {
-                                f.first_error.get_or_insert_with(|| e.to_string());
-                            }
-                        }
-                        f.left = f.left.saturating_sub(1);
-                    }
-                    if fresh.as_ref().is_some_and(|f| f.left == 0) {
-                        if let Some(f) = fresh.take() {
-                            report_fresh(&f);
-                        }
-                    }
-                }
-                d.release();
-            }
-            Ok(None) => stats.timeouts += 1,
-            Err(capture::Error::AccessLost | capture::Error::AccessDenied) => {
-                stats.errors += 1;
-                note(format!(
-                    "U3.0 item 3: duplication on {desktop} lost or denied; re-creating"
-                ));
-                if last_reinit_try.is_none_or(|t| t.elapsed() > Duration::from_millis(250)) {
-                    last_reinit_try = Some(Instant::now());
-                    if let Err(e) = d.reinit() {
-                        note(format!(
-                            "U3.0 item 3: re-creating the duplication on {desktop} failed: {e}"
-                        ));
-                    }
-                } else {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-            }
-            Err(e) => {
-                stats.errors += 1;
-                note(format!(
-                    "U3.0 item 3: acquiring a frame on {desktop} failed: {e}"
-                ));
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
-
-        while let Ok(label) = snaps.try_recv() {
-            snap_seq += 1;
-            match (last.as_ref(), dup.as_ref()) {
-                (Some(l), Some(d)) => save(l, d, &snap_dir, snap_seq, &label),
-                _ => log!("snapshot {label}: no frame captured yet"),
-            }
-        }
-
-        if stats_at.elapsed() >= Duration::from_secs(5) {
-            log!(
-                "stats on {desktop} (5 s): frames {} (+{} pointer-only), timeouts {}, errors {}; long-lived encoder: {} ok, {} bytes, {} keyframes, {} errors",
-                stats.frames,
-                stats.pointer_only,
-                stats.timeouts,
-                stats.errors,
-                stats.early_ok,
-                stats.early_bytes,
-                stats.early_keyframes,
-                stats.early_errors
-            );
-            stats = Stats::default();
-            stats_at = Instant::now();
-        }
-    }
-    if let Some(f) = fresh.take() {
-        report_fresh(&f);
-    }
-}
-
-fn new_fresh(d: &Duplicator, desktop: &str) -> Option<Fresh> {
-    match Encoder::new(d.device(), config(d.dimensions())) {
-        Ok(encoder) => {
-            log!(
-                "U3.0 item 2: a new encoder created on {desktop}: {}",
-                if encoder.is_hardware() {
-                    "hardware"
-                } else {
-                    "SOFTWARE (hardware failed, see the tracing line above)"
-                }
-            );
-            Some(Fresh {
-                encoder,
-                desktop: desktop.to_owned(),
-                left: 30,
-                ok: 0,
-                bytes: 0,
-                first_error: None,
-            })
-        }
-        Err(e) => {
-            log!("U3.0 item 2: creating a new encoder on {desktop} failed: {e}");
-            None
-        }
-    }
-}
-
-fn report_fresh(f: &Fresh) {
-    log!(
-        "U3.0 item 2: the encoder created on {} encoded {} of {} frames ({} bytes){}",
-        f.desktop,
-        f.ok,
-        30 - f.left,
-        f.bytes,
-        f.first_error
-            .as_ref()
-            .map_or_else(String::new, |e| format!("; first error: {e}"))
-    );
-}
-
-fn save(l: &LastFrame, d: &Duplicator, dir: &Path, seq: u32, label: &str) {
-    let safe: String = label
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let path = dir.join(format!("{seq:03}-{safe}.bmp"));
-    match l.save(d.device(), d.context(), &path) {
-        Ok((w, h)) => log!("snapshot {} ({w}x{h})", path.display()),
-        Err(e) => log!("snapshot {label} failed: {e}"),
     }
 }

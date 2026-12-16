@@ -22,7 +22,7 @@ in §8 as device-only and is answered by the U3.0 spike or a phase checklist.
 | S | This plan + structure ([10a](10a-STRUCTURE-AND-FLOWS.md)), adversarial review folded in, Microsoft references read | **in progress**: plan and 10a written, review folded in (§7), Microsoft references read and folded in (§8, §9). Open: the owner's answers to D3, D7 and D8 (§5) |
 | U1 | The viewer is told what the host's screen is doing | **complete** (`b6053f0`; review fixes `61cc9b1`, `832fe60`; CI fixes `5b1021a`, `9ae8e4a`, `26b4207`, `fce6796`; reviewed independently in two rounds, the keyframe rule in a third; CI green on Windows, macOS and Linux at `fce6796`), **device-pending**: [checklists/UNLOCK-U1.md](checklists/UNLOCK-U1.md). Nothing of it has run on a Windows device; known gap: §10 F3. As built: §4 U1 |
 | U2 | Service: session events; a sign-in no longer waits out the launch delay | **complete** (`b7d4787`, review fixes `0c31f97`; reviewed independently; CI green on Windows, macOS and Linux at `7884dd6`), **device-pending**: [checklists/UNLOCK-U2.md](checklists/UNLOCK-U2.md). The Windows half has run in CI's tests only, never as a service on a device. As built: §4 U2 |
-| U3 | The agent: the lock screen of a signed-in user | **U3.0 spike tool built** (`native/spikes/unlock-probe`, `3788d53`), **device run pending**: [checklists/UNLOCK-U3.0.md](checklists/UNLOCK-U3.0.md). It compiles and passes clippy for the Windows target and has never run on a device. Nothing of U3.1–U3.3 is built; they wait for the answers. As built: §4 U3.0 |
+| U3 | The agent: the lock screen of a signed-in user | **U3.0 spike in progress** (`native/spikes/unlock-probe`, `3788d53`; built in CI, `73dacfb`): run 1 on one PC answered items 4–7 and part of 2 and 3, not item 1 (§4 U3.0, Run 1); probe v2 for run 2 is built, **device run 2 pending**: [checklists/UNLOCK-U3.0.md](checklists/UNLOCK-U3.0.md). Nothing of U3.1–U3.3 is built; they wait for the answers. As built: §4 U3.0 |
 | U4 | Ctrl+Alt+Del and Lock | not started |
 | U5 | UAC prompts | not started |
 | S6 | Structure and review for the sign-in screen | not started |
@@ -388,7 +388,7 @@ agent that does nothing.
   6. Does `GetNamedPipeServerSessionId` work on a client handle (10a §3.4)?
   7. Can the agent be the first process of a fresh job object created by the service (§8 row 6)?
   8. What does a secure screen saver look like to the agent (input desktop `ScreenSaver`)?
-  - **As built** (device run pending: [checklists/UNLOCK-U3.0.md](checklists/UNLOCK-U3.0.md)):
+  - **As built** (device runs: [checklists/UNLOCK-U3.0.md](checklists/UNLOCK-U3.0.md)):
     `native/spikes/unlock-probe`, a standalone crate outside the workspace that uses the shipped
     `capture` and `codec` crates unchanged. `unlock-probe run` (administrator) installs a
     temporary LocalSystem service, marked for deletion as soon as it starts. The service logs
@@ -403,8 +403,53 @@ agent that does nothing.
     lock, `KEYEVENTF_UNICODE` on the second) and presses Enter, with a snapshot after each step
     (items 1, 4). The checklist has an optional step that unlocks a throwaway account with its
     real password, the definitive answer to item 1. Cross-checked from Linux only
-    (`cargo clippy --target x86_64-pc-windows-msvc -- -D warnings`); not yet built or run on
-    Windows.
+    (`cargo clippy --target x86_64-pc-windows-msvc -- -D warnings`); built on Windows in CI by
+    `.github/workflows/unlock-probe.yml` (`73dacfb`), which gives testers the exe.
+  - **Run 1** (2026-12-16, one PC: build 26300.10251, which reports itself as "Windows 10 Home"
+    in the registry as Windows 11 does, 1920×1080, one adapter). Partial; what it shows:
+    - Item 7: **yes**, the agent is the first process of a fresh job created by the service.
+    - Item 6: **yes**, `GetNamedPipeServerSessionId` works on a client handle (the agent's own
+      and the user's `pipe-client` both read session 1). The pipe's owner, created by SYSTEM
+      with no explicit owner, is `S-1-5-32-544` (BUILTIN\Administrators), not SYSTEM: a SYSTEM
+      token's default owner is Administrators. So the explicit SYSTEM owner of 10a K14 is
+      required for the host's owner check (10a §3.4) to pass; it is not a nicety.
+    - Item 5: on lock, the input desktop became `Winlogon` about 3–20 ms **before** the service
+      received `SESSION_LOCK`; the lock state polled at the switch still read unlocked and read
+      locked about 60 ms later (the service read locked when the event arrived). On unlock,
+      `SESSION_UNLOCK` arrived 12–19 ms **before** the desktop went back to `Default`. While
+      locked, `Winlogon` had input only briefly (0.3–1.3 s); then the input desktop was
+      `Default` (the lock-screen curtain) for as long as nobody touched the PC (1 min 46 s in
+      one lock), and `Winlogon` again when the PIN/password screen came up. **The locked
+      session is mostly on `Default`**, and 10a §3.5's table gives the agent nothing to do on
+      `Default` whatever the lock state. Who shows the curtain, and how the viewer gets from it
+      to the password screen, is a question for U3's design review after the spike.
+    - Item 4: `SendInput` from a thread attached to the desktop that does not have input fails
+      with `ERROR_ACCESS_DENIED` and inserts 0 events (not silently lost). From a thread on
+      `Winlogon` all events were inserted; what they did on screen is not yet known.
+    - Item 2: the hardware H.264 encoder failed with `E_FAIL` as SYSTEM even on `Default`; the
+      software encoder worked. Not yet known whether this PC refuses it to the user too.
+    - Item 3: `DuplicateOutput1` failed with `DXGI_ERROR_UNSUPPORTED` (the probe was not
+      per-monitor DPI aware v2; the app's manifest is) and the fallback `DuplicateOutput` was
+      used. After the first desktop switch, re-creating the duplication on the same device
+      failed once with `E_INVALIDARG` and then "succeeded", but every `AcquireNextFrame`
+      afterwards failed (access lost or denied) for the rest of the run, also on `Default`
+      after unlocking. So every lock snapshot showed the last desktop frame. Unverified cause:
+      `capture::Duplicator::reinit` creates the new duplication while the old one is still
+      held, and "already duplicating this output" is a documented `E_INVALIDARG` cause. This
+      bears on U3.1 (one device across switches) and may bear on the shipped host's reinit.
+    - Item 1: **not answered.** The first lock was unlocked 4.3 s after locking, before the
+      test reached the password screen. **A probe bug:** v1 did not check the lock state
+      during its test and typed the marker and Enter into the signed-in desktop. In the second
+      lock the marker was typed while `Winlogon` had input; what it did is not known yet.
+    - Item 8: not exercised.
+  - **v2 of the probe**, for run 2: re-reads the lock state before every input step and stops
+    when unlocked; starts the test 5 s after the lock and presses Space on the curtain, then
+    waits for the password screen and types nothing if it does not come; becomes per-monitor
+    DPI aware v2 first and logs the adapters; recovers capture in rungs (same device, then a
+    new device with everything on the old one dropped first, then a new thread) and logs
+    which one brought frames back and after how long; counts lost, denied and other errors
+    apart; marks a snapshot `-STALE` when no frame arrived since the switch; and adds
+    `capture-test`, the same duplication and encoder run as the signed-in user.
 - U3.1 (no behaviour change) `capture::Duplicator` splits device creation from duplication; the
   `input` crate's keyboard hook moves behind a feature the agent does not enable; the handle leak
   in `InputDesktopFollower::follow` (`crates/elevation/src/desktop.rs:58`) is fixed.

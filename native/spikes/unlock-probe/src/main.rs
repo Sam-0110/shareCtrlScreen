@@ -1,6 +1,6 @@
 //! `unlock-probe`: the U3.0 device spike of plans/10-REMOTE-UNLOCK.md §4.
 //!
-//! One executable, four roles:
+//! One executable, five roles:
 //!
 //! * `run` (an administrator's console): installs a throwaway LocalSystem service
 //!   pointing at this executable, starts it, marks it for deletion at once (so it
@@ -16,6 +16,8 @@
 //!   there. While the session is locked it runs the input test once per lock.
 //! * `pipe-client` (the signed-in user's normal console): opens the agent's pipe
 //!   as the host would and reports what the server checks of 10a §3.4 return.
+//! * `capture-test` (the same console): the agent's capture and encoder, run as
+//!   the user, to tell a machine's limits from the SYSTEM context's.
 //!
 //! What each question of U3.0 reads from the logs is in
 //! plans/checklists/UNLOCK-U3.0.md.
@@ -27,7 +29,11 @@ mod bmp;
 #[cfg(windows)]
 mod cli;
 #[cfg(windows)]
+mod gpu;
+#[cfg(windows)]
 mod log;
+#[cfg(windows)]
+mod media;
 #[cfg(windows)]
 mod pipe;
 #[cfg(windows)]
@@ -58,6 +64,7 @@ fn main() -> std::process::ExitCode {
         cli::Command::Service(opts) => svc::dispatch(opts),
         cli::Command::Agent(opts) => agent::run(&opts),
         cli::Command::PipeClient => pipe::client(),
+        cli::Command::CaptureTest => gpu::capture_test(),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
