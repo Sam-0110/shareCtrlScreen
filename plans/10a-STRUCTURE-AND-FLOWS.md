@@ -788,7 +788,8 @@ by an administrator through an elevated action, designed with U5.
 - `device()`: the wrapper's device, the same in every state. The host's own thread never leaves
   `Default` (its follow of `Winlogon` is denied), so the agent's rule of a device per desktop
   (§3.5) does not apply to it; its local re-duplication releases the old duplication first
-  (U3.1b, as Microsoft requires after `ACCESS_LOST`). Whether the shipped host gets frames back on
+  (U3.1b, as Microsoft requires after `ACCESS_LOST`; built in `0d6fdef`, with every frame-request
+  error a loss and no busy loop after a re-duplication that is lost at once). Whether the shipped host gets frames back on
   its device after a lock is U3.0 item 10: not with today's order, and at once when the old
   duplication is released first (plan 10 §4 U3.0 runs 4 and 5). Whether to build this fallback
   as well is plan 10 D10 (recommended: not now): `reinit` creates a new device when re-duplication on the old one fails, and the

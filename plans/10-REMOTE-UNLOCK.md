@@ -22,7 +22,7 @@ in §8 as device-only and is answered by the U3.0 spike or a phase checklist.
 | S | This plan + structure ([10a](10a-STRUCTURE-AND-FLOWS.md)), adversarial review folded in, Microsoft references read | **in progress**: plan and 10a written, review folded in (§7), Microsoft references read and folded in (§8, §9); 10a revised after U3.0 and its second adversarial review (2026-12-16, 18 findings) folded in (10a §9); D3, D7 and D8 answered by the owner (2026-12-16, §5). Open: the owner's answers to follow-ups F1, F3 and F4 (§10), and S6's own decisions (D4, D6) |
 | U1 | The viewer is told what the host's screen is doing | **complete** (`b6053f0`; review fixes `61cc9b1`, `832fe60`; CI fixes `5b1021a`, `9ae8e4a`, `26b4207`, `fce6796`; reviewed independently in two rounds, the keyframe rule in a third; CI green on Windows, macOS and Linux at `fce6796`), **device-pending**: [checklists/UNLOCK-U1.md](checklists/UNLOCK-U1.md). Nothing of it has run on a Windows device; known gap: §10 F3. As built: §4 U1 |
 | U2 | Service: session events; a sign-in no longer waits out the launch delay | **complete** (`b7d4787`, review fixes `0c31f97`; reviewed independently; CI green on Windows, macOS and Linux at `7884dd6`), **device-pending**: [checklists/UNLOCK-U2.md](checklists/UNLOCK-U2.md). The Windows half has run in CI's tests only, never as a service on a device. As built: §4 U2 |
-| U3 | The agent: the lock screen of a signed-in user | **U3.0 spike in progress** (`native/spikes/unlock-probe`, `3788d53`; built in CI, `73dacfb`): runs 1–3 on one PC (§4 U3.0): **a SYSTEM process in the session unlocked the PC by typing the password** (item 1, yes); SYSTEM captures `Winlogon` with a new device per desktop switch; items 4–7 answered, item 2 answered for a SYSTEM process (the host's own encoder on a locked machine is checked in U3's checklist); the hardware encoder's failure on this PC was a bug of ours, fixed (`e0f9274`). **Open:** the display off (item 3) and the secure screen saver (item 8). 10a is revised for the findings (curtain on `Default`, settle window, a device per desktop, refused input, the pipe's session check), and its adversarial review (18 findings, 3 blockers, all accepted) is folded in (10a §9); U3.0 items 9 and 10 answered by `unlock-probe host-test` (runs 4 and 5): the host's input reaches the curtain (a key lifts it, a mouse move does not); after a lock the host's capture does not come back on its device with today's `reinit` but does at once when the old duplication is released first; and the lock's first frame-request error is `DXGI_ERROR_INVALID_CALL`, which ends the host's stream today. All three are U3.1b; D10 (the new-device fallback) is open: [checklists/UNLOCK-U3.0.md](checklists/UNLOCK-U3.0.md). Nothing of U3.1–U3.3 is built; they wait for the answers. As built: §4 U3.0 |
+| U3 | The agent: the lock screen of a signed-in user | **U3.0 spike in progress** (`native/spikes/unlock-probe`, `3788d53`; built in CI, `73dacfb`): runs 1–3 on one PC (§4 U3.0): **a SYSTEM process in the session unlocked the PC by typing the password** (item 1, yes); SYSTEM captures `Winlogon` with a new device per desktop switch; items 4–7 answered, item 2 answered for a SYSTEM process (the host's own encoder on a locked machine is checked in U3's checklist); the hardware encoder's failure on this PC was a bug of ours, fixed (`e0f9274`). **Open:** the display off (item 3) and the secure screen saver (item 8). 10a is revised for the findings (curtain on `Default`, settle window, a device per desktop, refused input, the pipe's session check), and its adversarial review (18 findings, 3 blockers, all accepted) is folded in (10a §9); U3.0 items 9 and 10 answered by `unlock-probe host-test` (runs 4 and 5): the host's input reaches the curtain (a key lifts it, a mouse move does not); after a lock the host's capture does not come back on its device with today's `reinit` but does at once when the old duplication is released first; and the lock's first frame-request error is `DXGI_ERROR_INVALID_CALL`, which ends the host's stream today. All three are U3.1b; D10 (the new-device fallback) is open: [checklists/UNLOCK-U3.0.md](checklists/UNLOCK-U3.0.md). **U3.1b complete** (`0d6fdef`), **device-pending**: [checklists/W8.md](checklists/W8.md) §5 (a lock and an unlock with a viewer connected) and a `host-test` run built from it. Nothing of U3.1, U3.1c, U3.2 or U3.3 is built. As built: §4 U3.0, §4 U3.1b |
 | U4 | Ctrl+Alt+Del and Lock | not started |
 | U5 | UAC prompts | not started |
 | S6 | Structure and review for the sign-in screen | not started |
@@ -595,6 +595,25 @@ agent that does nothing.
   successful `reinit` no longer spins: the host loop waits its 250 ms before the next
   `reinit` (run 5: about 1500 reinits a second). 10a §4.1's new-device fallback is not needed
   on this PC; whether to build it anyway is D10.
+  **Complete** (`0d6fdef`), **device-pending** ([checklists/W8.md](checklists/W8.md) §5; a
+  `host-test` built from this commit should log "came back … on the SAME device" after one or
+  two `reinit`s). As built:
+  (a) `capture::Duplicator` classifies every frame-request error (`frame_error`: `ACCESS_LOST`,
+  `E_ACCESSDENIED`, the rest with its code; a frame without a resource is a loss too), and
+  `platform-windows` maps all of them but a missing output to `CaptureError::Lost` (`frame_err`;
+  creating a duplication keeps `capture_err`, where a real backend error still ends the stream),
+  logging each distinct other error once until a frame comes back. A device that is really
+  broken is not hidden: its `reinit` fails, which the host loop reports once and retries.
+  (b) `Duplicator::reinit` drops the lost duplication before it duplicates again; if that
+  fails, none is held and every request reports a loss until a `reinit` succeeds. The size is
+  read once per duplication. (c) the host loop marks a successful `reinit` unproven until an
+  `acquire` works; a loss in that state waits `REINIT_RETRY` (250 ms, also the wait after a
+  failed `reinit`) and is logged once, with its recovery. Tests: the classification
+  (`capture`, `platform-windows`), the mock's new `MockOutage::relost` and shared
+  `reinit_count`, and the loopback test
+  `a_capture_lost_again_after_each_reinit_is_retried_at_the_loops_pace` (8 re-creations lost at
+  once take ≥ 1.9 s; without (c) they took 263 ms and the test fails). `unlock-probe host-test`
+  waits the same way, so it measures the fixed host.
   `Duplicator::reinit` (`crates/capture/src/lib.rs:333`) creates the new duplication before the
   lost one is released, which breaks Microsoft's rule (after `DXGI_ERROR_ACCESS_LOST` "the
   application must release the IDXGIOutputDuplication interface and create a new" one; "already
