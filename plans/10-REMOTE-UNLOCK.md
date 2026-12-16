@@ -22,7 +22,7 @@ in §8 as device-only and is answered by the U3.0 spike or a phase checklist.
 | S | This plan + structure ([10a](10a-STRUCTURE-AND-FLOWS.md)), adversarial review folded in, Microsoft references read | **in progress**: plan and 10a written, review folded in (§7), Microsoft references read and folded in (§8, §9); 10a revised after U3.0 and its second adversarial review (2026-12-16, 18 findings) folded in (10a §9); D3, D7 and D8 answered by the owner (2026-12-16, §5). Open: the owner's answers to follow-ups F1, F3 and F4 (§10), and S6's own decisions (D4, D6) |
 | U1 | The viewer is told what the host's screen is doing | **complete** (`b6053f0`; review fixes `61cc9b1`, `832fe60`; CI fixes `5b1021a`, `9ae8e4a`, `26b4207`, `fce6796`; reviewed independently in two rounds, the keyframe rule in a third; CI green on Windows, macOS and Linux at `fce6796`), **device-pending**: [checklists/UNLOCK-U1.md](checklists/UNLOCK-U1.md). Nothing of it has run on a Windows device; known gap: §10 F3. As built: §4 U1 |
 | U2 | Service: session events; a sign-in no longer waits out the launch delay | **complete** (`b7d4787`, review fixes `0c31f97`; reviewed independently; CI green on Windows, macOS and Linux at `7884dd6`), **device-pending**: [checklists/UNLOCK-U2.md](checklists/UNLOCK-U2.md). The Windows half has run in CI's tests only, never as a service on a device. As built: §4 U2 |
-| U3 | The agent: the lock screen of a signed-in user | **U3.0 spike in progress** (`native/spikes/unlock-probe`, `3788d53`; built in CI, `73dacfb`): runs 1–3 on one PC (§4 U3.0): **a SYSTEM process in the session unlocked the PC by typing the password** (item 1, yes); SYSTEM captures `Winlogon` with a new device per desktop switch; items 4–7 answered, item 2 answered for a SYSTEM process (the host's own encoder on a locked machine is checked in U3's checklist); the hardware encoder's failure on this PC was a bug of ours, fixed (`e0f9274`). **Open:** the display off (item 3) and the secure screen saver (item 8). 10a is revised for the findings (curtain on `Default`, settle window, a device per desktop, refused input, the pipe's session check), and its adversarial review (18 findings, 3 blockers, all accepted) is folded in (10a §9); U3.0 items 9 and 10 answered by `unlock-probe host-test` (run 4): the host's input reaches the curtain (a key lifts it, a mouse move does not), and after a lock the host's capture **does not come back on its device** while a new device works at once; run 4 also found that a `DXGI_ERROR_INVALID_CALL` from a frame request ends the host's stream. Both go into U3.1b; run 5 (`host-test` with release-first and error logging) is pending: [checklists/UNLOCK-U3.0.md](checklists/UNLOCK-U3.0.md). Nothing of U3.1–U3.3 is built; they wait for the answers. As built: §4 U3.0 |
+| U3 | The agent: the lock screen of a signed-in user | **U3.0 spike in progress** (`native/spikes/unlock-probe`, `3788d53`; built in CI, `73dacfb`): runs 1–3 on one PC (§4 U3.0): **a SYSTEM process in the session unlocked the PC by typing the password** (item 1, yes); SYSTEM captures `Winlogon` with a new device per desktop switch; items 4–7 answered, item 2 answered for a SYSTEM process (the host's own encoder on a locked machine is checked in U3's checklist); the hardware encoder's failure on this PC was a bug of ours, fixed (`e0f9274`). **Open:** the display off (item 3) and the secure screen saver (item 8). 10a is revised for the findings (curtain on `Default`, settle window, a device per desktop, refused input, the pipe's session check), and its adversarial review (18 findings, 3 blockers, all accepted) is folded in (10a §9); U3.0 items 9 and 10 answered by `unlock-probe host-test` (runs 4 and 5): the host's input reaches the curtain (a key lifts it, a mouse move does not); after a lock the host's capture does not come back on its device with today's `reinit` but does at once when the old duplication is released first; and the lock's first frame-request error is `DXGI_ERROR_INVALID_CALL`, which ends the host's stream today. All three are U3.1b; D10 (the new-device fallback) is open: [checklists/UNLOCK-U3.0.md](checklists/UNLOCK-U3.0.md). Nothing of U3.1–U3.3 is built; they wait for the answers. As built: §4 U3.0 |
 | U4 | Ctrl+Alt+Del and Lock | not started |
 | U5 | UAC prompts | not started |
 | S6 | Structure and review for the sign-in screen | not started |
@@ -556,6 +556,24 @@ agent that does nothing.
       it (`crates/engine/src/media/host.rs:1120-1123`). Not yet seen in the shipped host (the
       app's `app.log` would show `capture: windows: …` and no frames after), but nothing in the
       code stops it. U3.1b takes it on (below).
+  - **Run 5** (2026-12-16, the same PC, `host-test` v2 at `1d83eab`, started unlocked, one lock
+    and one unlock):
+    - **The lock itself gives `DXGI_ERROR_INVALID_CALL` first, not `ACCESS_LOST`.** When
+      `Winlogon` took input, the first failing frame request returned 0x887A0001; the same at
+      the curtain → password screen switch. So the shipped host, on this PC, **ends its main
+      stream at every lock** (run 4's finding, now for the lock itself). Not yet seen in the
+      app's own `app.log`.
+    - **With the host's `reinit` order, the same device never recovers; releasing first fixes
+      it.** On the curtain (254 ms after the lock) and after the unlock, `reinit` reported
+      success and every frame request then returned `ACCESS_LOST` (2966 and 3153 times in 2 s,
+      a busy loop, with 2 and 19 `INVALID_CALL`s among them). Releasing the old duplication and
+      duplicating again **on the same device** gave a frame at once, both times (0 ms and
+      10 ms). So item 10 is: no with today's code, yes with U3.1b (b); the new device of 10a
+      §4.1 was not needed.
+    - Item 9 again yes: 195 frames on the curtain, its snapshot is the lock screen (picture,
+      clock, a weather widget naming a city); a mouse move did not lift it, Space did (42 ms).
+      The curtain shows what Windows' lock-screen settings put there (here: weather with a
+      location), which a view-only viewer sees under D8.
   - **U3.0 outcome:** items 1, 4, 5, 6 and 7 are answered on one PC; item 3 is answered for the
     screen on, with the change below; item 2 holds the software path on this PC; the display-off
     case (item 3) and the secure screen saver (item 8) are not yet seen. Four findings change
@@ -568,14 +586,15 @@ agent that does nothing.
   the agent can create a device per desktop (10a §3.5, K22); the `input` crate's keyboard hook
   moves behind a feature the agent does not enable; the handle leak in
   `InputDesktopFollower::follow` (`crates/elevation/src/desktop.rs:58`) is fixed.
-- U3.1b (a fix to the shipped host, ships on its own with the W8 checklist re-run). Run 4
-  answered item 10 (no) and found the stream-ending error, so U3.1b is now three parts: (a) a
-  frame-request error other than "no such output" no longer ends the stream: it is a loss the
-  host recovers from like the others; (b) `reinit` releases the old duplication first (below);
-  (c) if the desktop is reachable and the same device still delivers nothing, the capture
-  creates a new device and the engine rebuilds the encoder on it (10a §4.1's fallback). Run 5
-  (`host-test`) says whether (b) alone brings frames back on this PC; (c) stays as the fallback
-  either way, since run 4 showed the same device can stay dead.
+- U3.1b (a fix to the shipped host, ships on its own with the W8 checklist re-run). Runs 4
+  and 5 answered item 10 and found the stream-ending error. U3.1b: (a) a frame-request error
+  other than "no such output" (`DXGI_ERROR_INVALID_CALL` included, from `AcquireNextFrame` or
+  the metadata calls after it) no longer ends the stream: it is a loss the host recovers from
+  like the others; (b) `reinit` releases the old duplication before it duplicates again on the
+  same device, which run 5 showed brings frames back at once; (c) a loss right after a
+  successful `reinit` no longer spins: the host loop waits its 250 ms before the next
+  `reinit` (run 5: about 1500 reinits a second). 10a §4.1's new-device fallback is not needed
+  on this PC; whether to build it anyway is D10.
   `Duplicator::reinit` (`crates/capture/src/lib.rs:333`) creates the new duplication before the
   lost one is released, which breaks Microsoft's rule (after `DXGI_ERROR_ACCESS_LOST` "the
   application must release the IDXGIOutputDuplication interface and create a new" one; "already
@@ -662,6 +681,7 @@ Whole-feature review, the README status table, version bump, release.
 | D7 | UAC prompts: once the agent serves them, any program running as the signed-in user can approve its own elevation on an administrator's account (§3.2). What is the default? | **Off until an administrator turns it on for the machine** (owner, 2026-12-16: "yes" to the recommendation). The alternative, on by default, matches AnyDesk and gives up UAC's protection on every machine that installs ShareCtrlScreen |
 | D8 | Does a **view-only** viewer see the lock screen and UAC prompts? They can show account names, notifications and a password someone reveals while typing locally. And the lock-screen curtain (a locked session shown on `Default`: wallpaper, clock, notifications the user allows there; found in U3.0)? | **Decided** (owner, 2026-12-16, as recommended): a view-only viewer does **not** see the lock screen or prompts; it gets `blocked` with the reason. It **does** see the curtain, as the normal desktop, since the host can already show it today and it shows less than the desktop |
 | D9 | "Lock remote computer" | Kept from the approved outline, offered only by a host in `password` mode (design review, 2026-11-27) |
+| D10 | U3.1b: build 10a §4.1's new-device fallback (a new device when the same one stays dead, and the engine rebuilding the encoder on it)? | **Open.** Recommended: no, not now. Run 5 shows releasing first is enough on this PC, and the fallback is an engine change (encoder rebuild on a device change) with nothing to test it against. It stays designed in 10a §4.1; it is built if a device's W8 or U3 checklist shows the same device dead after releasing first |
 
 ## 6. Risks
 

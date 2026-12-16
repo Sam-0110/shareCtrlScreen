@@ -498,7 +498,10 @@ single-threaded apartment, so `SetThreadDesktop` works on all of them.
   the other 3 were followed by another switch within 300 ms). The run does not separate the
   device from a second cause (the old duplication was still held, which Microsoft lists as an
   `E_INVALIDARG` reason), so the agent removes both. The agent has no encoder, so a new device
-  costs it nothing but the copy into the section.
+  costs it nothing but the copy into the section. (U3.0 run 5 separated the two causes for the
+  user's host on `Default`: releasing the old duplication first was enough on the same device.
+  For a SYSTEM thread that moves between `Winlogon` and `Default` this is not shown, and the
+  new device is cheap for the agent, so the rule stays.)
 - A duplication loss that is not a desktop change (a mode change) ends that attachment with
   `Resized`; the host attaches again and reads the new size.
 - One section, one writer: a capture thread writes its section only after the previous `Ack`.
@@ -786,8 +789,9 @@ by an administrator through an elevated action, designed with U5.
   `Default` (its follow of `Winlogon` is denied), so the agent's rule of a device per desktop
   (§3.5) does not apply to it; its local re-duplication releases the old duplication first
   (U3.1b, as Microsoft requires after `ACCESS_LOST`). Whether the shipped host gets frames back on
-  its device after a lock is U3.0 item 10. If item 10 shows it does not, the fallback is already
-  designed: `reinit` creates a new device when re-duplication on the old one fails, and the
+  its device after a lock is U3.0 item 10: not with today's order, and at once when the old
+  duplication is released first (plan 10 §4 U3.0 runs 4 and 5). Whether to build this fallback
+  as well is plan 10 D10 (recommended: not now): `reinit` creates a new device when re-duplication on the old one fails, and the
   engine, which compares the device's identity after every successful `reinit`, rebuilds the
   encoder on the new device (today it builds the encoder once per capture object,
   `media/host.rs:627`, and only a monitor switch rebuilds it, `media/host.rs:714-733`).
