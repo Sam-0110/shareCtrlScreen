@@ -51,9 +51,27 @@
 //! again after a sign-out and sign-in in the same session, as after a session
 //! change; while the same user stays signed in it stays down.
 //!
-//! A brief `None` from the console (the docs say `WTSGetActiveConsoleSessionId`
-//! returns 0xFFFFFFFF while a session is being attached or detached) is a
-//! session change, as before U2.
+//! ## A moment with no console session (plan 10 F1)
+//!
+//! `WTSGetActiveConsoleSessionId` returns 0xFFFFFFFF ("no session") while a
+//! session is being attached to or detached from the console. Before F1 that
+//! moment was a session change: when the same session came back it counted as
+//! new, a second host was launched beside the running one, stepped aside with
+//! exit code 0, and the running host was no longer watched, so a later crash
+//! of it was not relaunched until the session really changed. Now a "no
+//! session" shorter than [`NO_SESSION_GRACE`] changes nothing: the session,
+//! its host (still watched), its user and its backoff are kept, and nothing is
+//! launched or checked meanwhile. The same session coming back carries on; a
+//! different one is a session change at once; a "no session" that lasts the
+//! whole grace is one too.
+//!
+//! ## References
+//!
+//! - `WTSGetActiveConsoleSessionId` ("If there is no session attached to the
+//!   physical console, (for example, if the physical console session is in the
+//!   process of being attached or detached), this function returns
+//!   0xFFFFFFFF"):
+//!   <https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-wtsgetactiveconsolesessionid>
 
 use std::time::{Duration, Instant};
 
@@ -64,6 +82,10 @@ pub const MAX_RETRY: Duration = Duration::from_secs(300);
 /// A host that ran this long before dying counts as a fresh failure, not one
 /// more in a row.
 pub const STABLE_AFTER: Duration = Duration::from_secs(60);
+/// How long the console may report no session before that counts as the
+/// session going away (module docs): three of the service loop's 2 s polls,
+/// so one poll that lands in an attach or detach, or two, change nothing.
+pub const NO_SESSION_GRACE: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Host {
@@ -108,6 +130,20 @@ pub enum EventEffect {
     Noted,
 }
 
+/// What [`Supervisor::follow`] made of the console's answer, for the log line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Followed {
+    /// Nothing changed.
+    Same,
+    /// The console reports no session; `session` and its host are kept for
+    /// up to [`NO_SESSION_GRACE`].
+    Detached { session: u32 },
+    /// The same session is back after `after` with no session.
+    Reattached { session: u32, after: Duration },
+    /// A different session, or none after the grace: everything starts over.
+    Changed { from: Option<u32>, to: Option<u32> },
+}
+
 /// How a host the service watched ended, for the log line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
@@ -126,6 +162,9 @@ pub struct Supervisor {
     /// Failures in a row (host deaths and failed launches) since the last
     /// stable run; sets the next delay.
     failures: u32,
+    /// Since when the console has reported no session while `session` is
+    /// kept (module docs, F1). `None` whenever the console reports one.
+    detached_since: Option<Instant>,
 }
 
 impl Default for Supervisor {
@@ -141,21 +180,56 @@ impl Supervisor {
             host: Host::Wanted,
             user: User::Unknown,
             failures: 0,
+            detached_since: None,
         }
     }
 
     /// Follow the active console session (`None`: no session at the console).
     /// A session change starts over: the new session wants a host, its user
     /// is not known yet, and the old session's host is no longer this
-    /// service's concern. [`poll`](Self::poll) does this too; the loop calls it
-    /// first so that events and the token check apply to the current session.
-    pub fn follow(&mut self, active: Option<u32>) {
-        if active != self.session {
-            self.session = active;
-            self.host = Host::Wanted;
-            self.user = User::Unknown;
-            self.failures = 0;
+    /// service's concern. A "no session" shorter than [`NO_SESSION_GRACE`] is
+    /// not a change (module docs). [`poll`](Self::poll) does this too; the loop
+    /// calls it first so that events and the token check apply to the current
+    /// session. Idempotent: calling it again with the same `active` returns
+    /// [`Followed::Same`].
+    pub fn follow(&mut self, active: Option<u32>, now: Instant) -> Followed {
+        match (active, self.session) {
+            (Some(id), Some(kept)) if id == kept => match self.detached_since.take() {
+                Some(since) => Followed::Reattached {
+                    session: id,
+                    after: now.saturating_duration_since(since),
+                },
+                None => Followed::Same,
+            },
+            (None, None) => Followed::Same,
+            (None, Some(kept)) => match self.detached_since {
+                None => {
+                    self.detached_since = Some(now);
+                    Followed::Detached { session: kept }
+                }
+                Some(since) if now.saturating_duration_since(since) < NO_SESSION_GRACE => {
+                    Followed::Same
+                }
+                Some(_) => self.start(None),
+            },
+            (Some(_), _) => self.start(active),
         }
+    }
+
+    /// Start over in `session` (module docs).
+    fn start(&mut self, session: Option<u32>) -> Followed {
+        let from = std::mem::replace(&mut self.session, session);
+        self.host = Host::Wanted;
+        self.user = User::Unknown;
+        self.failures = 0;
+        self.detached_since = None;
+        Followed::Changed { from, to: session }
+    }
+
+    /// Whether the console reports no session while the last one is kept
+    /// (within [`NO_SESSION_GRACE`]).
+    pub fn detached(&self) -> bool {
+        self.detached_since.is_some()
     }
 
     /// The active console session the supervisor follows.
@@ -164,10 +238,12 @@ impl Supervisor {
     }
 
     /// Whether the loop should check now that a user is signed in (by asking
-    /// for the token): whenever there is a session and no host is running in
-    /// it.
+    /// for the token): whenever there is a session at the console and no host
+    /// is running in it. Not while the console reports no session: a token
+    /// query that fails in that moment would read as a sign-out, and the next
+    /// one as a sign-in that relaunches a host the user quit.
     pub fn wants_user_check(&self) -> bool {
-        self.session.is_some() && !self.watching()
+        self.session.is_some() && !self.watching() && !self.detached()
     }
 
     /// The user's token for the active session could be had. Turns a sign-in
@@ -233,12 +309,13 @@ impl Supervisor {
 
     /// Called every poll with the active console session (`None`: no
     /// session at the console). Returns the session to launch a host into
-    /// now, if any: never while its user is known to be absent. A session
-    /// change starts over ([`follow`](Self::follow)).
+    /// now, if any: never while its user is known to be absent, and never
+    /// while the console reports no session (the session is not attached to
+    /// it). A session change starts over ([`follow`](Self::follow)).
     pub fn poll(&mut self, active: Option<u32>, now: Instant) -> Option<u32> {
-        self.follow(active);
+        self.follow(active, now);
         let session = self.session?;
-        if self.user == User::Absent {
+        if self.user == User::Absent || self.detached() {
             return None;
         }
         match self.host {
@@ -342,9 +419,107 @@ mod tests {
         assert!(!s.watching());
         assert_eq!(s.poll(S1, t0 + secs(12)), None);
         assert_eq!(s.poll(S1, t0 + secs(100_000)), None);
-        // Signing out and back in brings it back.
+        // The console without a session for the whole grace, then the
+        // session again: a session change, which brings the host back.
         assert_eq!(s.poll(None, t0 + secs(100_001)), None);
-        assert_eq!(s.poll(S1, t0 + secs(100_002)), S1);
+        assert_eq!(s.poll(None, t0 + secs(100_001) + NO_SESSION_GRACE), None);
+        assert_eq!(s.poll(S1, t0 + secs(100_008)), S1);
+    }
+
+    // ---- A moment with no console session (F1) ----
+
+    /// The F1 case: the console reports no session for a moment and the same
+    /// session comes back. The running host stays watched, nothing is
+    /// launched, and a crash of that host later is relaunched as usual.
+    #[test]
+    fn a_brief_no_session_keeps_the_running_host_watched() {
+        let t0 = Instant::now();
+        let mut s = running(t0);
+        let blip = t0 + secs(100);
+        assert_eq!(
+            s.follow(None, blip),
+            Followed::Detached { session: 1 },
+            "the first poll without a session says so"
+        );
+        assert_eq!(s.follow(None, blip), Followed::Same, "idempotent");
+        assert_eq!(s.poll(None, blip + secs(2)), None);
+        assert!(s.watching(), "the running host is still watched");
+        assert_eq!(s.session(), S1);
+        assert_eq!(
+            s.follow(S1, blip + secs(3)),
+            Followed::Reattached {
+                session: 1,
+                after: secs(3)
+            }
+        );
+        assert_eq!(s.poll(S1, blip + secs(3)), None, "no second host");
+        assert!(s.watching());
+        // The host it kept watching crashes: relaunched after the first delay.
+        let died = blip + secs(60);
+        assert_eq!(
+            s.exited(0xC000_0005, died),
+            Exit::Abnormal {
+                code: 0xC000_0005,
+                retry_in: FIRST_RETRY
+            }
+        );
+        assert_eq!(s.poll(S1, died + FIRST_RETRY), S1);
+    }
+
+    /// While the console reports no session, no user check runs (it could
+    /// read as a sign-out and then as a sign-in) and nothing is launched,
+    /// even a relaunch that falls due; a host the user quit stays down after.
+    #[test]
+    fn nothing_is_checked_or_launched_while_the_console_has_no_session() {
+        let t0 = Instant::now();
+        let mut s = running(t0);
+        assert_eq!(s.exited(0, t0 + secs(5)), Exit::Clean);
+        assert!(s.wants_user_check());
+        s.follow(None, t0 + secs(6));
+        assert!(!s.wants_user_check());
+        assert_eq!(s.poll(None, t0 + secs(7)), None);
+        s.follow(S1, t0 + secs(8));
+        assert!(s.wants_user_check());
+        assert_eq!(s.poll(S1, t0 + secs(8)), None, "the quit host stays down");
+
+        // A relaunch that falls due during the moment waits for the session.
+        let mut s = running(t0);
+        let died = t0 + secs(10);
+        s.exited(1, died);
+        s.follow(None, died + secs(1));
+        assert_eq!(s.poll(None, died + FIRST_RETRY), None);
+        assert_eq!(s.poll(S1, died + FIRST_RETRY + secs(1)), S1);
+    }
+
+    /// The grace ends a "no session" that lasts: it is a session change. And
+    /// another session after a moment with none is one at once.
+    #[test]
+    fn a_lasting_no_session_or_another_session_is_a_change() {
+        let t0 = Instant::now();
+        let mut s = running(t0);
+        s.follow(None, t0 + secs(1));
+        assert_eq!(
+            s.follow(
+                None,
+                t0 + secs(1) + NO_SESSION_GRACE - Duration::from_millis(1)
+            ),
+            Followed::Same
+        );
+        assert_eq!(
+            s.follow(None, t0 + secs(1) + NO_SESSION_GRACE),
+            Followed::Changed { from: S1, to: None }
+        );
+        assert!(!s.watching());
+        assert!(!s.detached());
+        assert_eq!(s.poll(S1, t0 + secs(20)), S1, "a new start in session 1");
+
+        let mut s = running(t0);
+        s.follow(None, t0 + secs(1));
+        assert_eq!(
+            s.follow(S2, t0 + secs(2)),
+            Followed::Changed { from: S1, to: S2 }
+        );
+        assert_eq!(s.poll(S2, t0 + secs(2)), S2);
     }
 
     #[test]
@@ -491,7 +666,7 @@ mod tests {
     fn nobody_signed_in_attempts_no_launch_and_builds_no_delay() {
         let t0 = Instant::now();
         let mut s = Supervisor::new();
-        s.follow(S1);
+        s.follow(S1, t0);
         assert!(s.wants_user_check());
         assert!(s.user_left(), "first check: nobody");
         assert!(!s.user_left(), "logged once, not every poll");
@@ -510,7 +685,7 @@ mod tests {
     fn the_first_check_of_a_session_is_not_a_sign_in() {
         let t0 = Instant::now();
         let mut s = Supervisor::new();
-        s.follow(S1);
+        s.follow(S1, t0);
         // The service started with the user already signed in.
         assert_eq!(s.user_arrived(t0), None);
         assert_eq!(s.poll(S1, t0), S1);
@@ -718,17 +893,19 @@ mod tests {
     fn a_session_change_forgets_who_was_signed_in() {
         let t0 = Instant::now();
         let mut s = Supervisor::new();
-        s.follow(S1);
+        s.follow(S1, t0);
         assert!(s.user_left());
         assert_eq!(s.poll(S1, t0), None);
         // Fast user switching: the console moves to session 2.
         assert_eq!(s.poll(S2, t0 + secs(1)), S2);
-        // No session at all (0xFFFFFFFF): nothing to check or launch.
-        s.follow(None);
+        // No session at all (0xFFFFFFFF) for longer than the grace: nothing
+        // to check or launch.
+        s.follow(None, t0 + secs(2));
+        s.follow(None, t0 + secs(2) + NO_SESSION_GRACE);
         assert!(!s.wants_user_check());
         assert!(!s.user_left());
-        assert_eq!(s.user_arrived(t0 + secs(2)), None);
-        assert_eq!(s.poll(None, t0 + secs(2)), None);
+        assert_eq!(s.user_arrived(t0 + secs(10)), None);
+        assert_eq!(s.poll(None, t0 + secs(10)), None);
     }
 
     #[test]

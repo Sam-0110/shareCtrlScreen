@@ -79,7 +79,7 @@ mod windows_service {
     use std::time::{Duration, Instant};
 
     use crate::events::{Control, Inbox, SessionEvent};
-    use crate::supervise::{EventEffect, Exit, Supervisor};
+    use crate::supervise::{EventEffect, Exit, Followed, Supervisor, NO_SESSION_GRACE};
 
     use elevation::service::{Installed, Stopped, Uninstalled, SERVICE_NAME};
 
@@ -436,7 +436,7 @@ mod windows_service {
                 }
             }
             let active = elevation::active_console_session();
-            policy.follow(active);
+            log_follow(policy.follow(active, Instant::now()));
             take_events(&mut policy);
             check_user(&mut policy);
             if let Some(session) = policy.poll(active, Instant::now()) {
@@ -462,6 +462,32 @@ mod windows_service {
             INBOX.wait(POLL);
         }
         tracing::info!("the service is stopping; the host keeps running in its session");
+    }
+
+    /// One line for each change in what the console reports (plan 10 F1): a
+    /// moment with no session, its end, and a session change.
+    fn log_follow(followed: Followed) {
+        match followed {
+            Followed::Same => {}
+            Followed::Detached { session } => tracing::info!(
+                "the console reports no session (one is being attached or detached); keeping \
+                 session {session} and its host for up to {}s",
+                NO_SESSION_GRACE.as_secs()
+            ),
+            Followed::Reattached { session, after } => tracing::info!(
+                "console session {session} is back after {} ms; nothing changed",
+                after.as_millis()
+            ),
+            Followed::Changed { from, to } => tracing::info!(
+                "the console session changed from {} to {}",
+                session_name(from),
+                session_name(to)
+            ),
+        }
+    }
+
+    fn session_name(session: Option<u32>) -> String {
+        session.map_or_else(|| "none".to_owned(), |s| s.to_string())
     }
 
     /// Apply the session events the control handler recorded since the last
