@@ -18,6 +18,7 @@
 mod convert;
 pub mod decode;
 pub mod encode;
+mod mft;
 mod variant;
 
 pub use decode::{DecodedFrame, Decoder};

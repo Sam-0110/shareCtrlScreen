@@ -12,6 +12,21 @@
 //! (guaranteed by the encoder's zero B-frames) AND the decoder is in low-latency
 //! mode; both are required or a frame of delay remains. Note the H.264 **decoder**
 //! quirk — `CODECAPI_AVLowLatencyMode` is set as `VT_UI4`, not `VT_BOOL`.
+//!
+//! ## Choosing the decoder (plans/10 F4)
+//!
+//! [`Decoder::new`] tries each hardware decoder of the video surface device's own
+//! GPU in turn, then every hardware decoder when none is listed for it, then
+//! Microsoft's software decoder, as the encoder does ([`crate::mft`]). Before, it
+//! activated the first hardware decoder `MFTEnumEx` listed, whatever its GPU, and
+//! gave up on the hardware path if that one failed to configure.
+//!
+//! ## References
+//!
+//! - Choosing the MFT: [`crate::mft`]'s references.
+//! - `IMFActivate::ShutdownObject`, called when the decoder is dropped or a
+//!   candidate is abandoned:
+//!   <https://learn.microsoft.com/en-us/windows/win32/api/mfobjects/nf-mfobjects-imfactivate-shutdownobject>
 
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D11::{
@@ -22,6 +37,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::*;
 
+use crate::mft::{self, Role};
 use crate::{Codec, Error};
 
 /// A decoded frame as a GPU texture slice (§5c texture-array pitfall: decoded
@@ -36,6 +52,9 @@ pub struct DecodedFrame {
 /// directly; the software fallback outputs system-memory NV12 that this decoder
 /// uploads into `upload_tex` so the renderer sees the same `ID3D11Texture2D`.
 pub struct Decoder {
+    /// The activation object `transform` came from; shut down on drop, as
+    /// `IMFActivate::ShutdownObject`'s contract asks of whoever activated it.
+    activate: IMFActivate,
     transform: IMFTransform,
     input_id: u32,
     output_id: u32,
@@ -62,9 +81,11 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    /// Enumerate/instantiate the decoder MFT for `codec`, bind it to `device`
-    /// (shared with the renderer), and configure input/output + low latency. Falls
-    /// back to a software decoder + texture upload when no GPU decoder exists.
+    /// Find the decoder MFT for `codec`, bind it to `device` (shared with the
+    /// renderer), and configure input/output + low latency. Tries each hardware
+    /// decoder of the device's own GPU (module docs), each built end to end, as
+    /// a hardware MFT can be listed and still fail to configure; then the
+    /// software decoder + texture upload.
     pub fn new(
         device: &ID3D11Device,
         codec: Codec,
@@ -73,8 +94,41 @@ impl Decoder {
     ) -> Result<Self, Error> {
         super::encode::ensure_mf_startup();
         let subtype = input_subtype(codec);
+        let mut last_error = None;
+        for candidate in mft::hardware(Role::Decoder, device, subtype) {
+            match Self::build(device, codec, width, height, &candidate.activate, true) {
+                Ok(dec) => {
+                    tracing::info!("hardware {codec:?} decoder in use: {}", candidate.name);
+                    return Ok(dec);
+                }
+                Err(e) => {
+                    tracing::warn!("hardware {codec:?} decoder {} failed ({e})", candidate.name);
+                    mft::shutdown(&candidate.activate);
+                    last_error = Some(e);
+                }
+            }
+        }
+        if let Some(e) = last_error {
+            tracing::warn!("hardware {codec:?} decoder failed ({e}) — trying the software decoder");
+        }
+        let activate = mft::software(Role::Decoder, subtype)?.ok_or(Error::NoDecoder(codec))?;
+        Self::build(device, codec, width, height, &activate, false)
+            .inspect_err(|_| mft::shutdown(&activate))
+    }
 
-        let (transform, is_hw) = enumerate_decoder(subtype)?.ok_or(Error::NoDecoder(codec))?;
+    /// Activate `activate` and configure it end to end. On error the caller
+    /// shuts the activation object down.
+    fn build(
+        device: &ID3D11Device,
+        codec: Codec,
+        width: u32,
+        height: u32,
+        activate: &IMFActivate,
+        is_hw: bool,
+    ) -> Result<Self, Error> {
+        let subtype = input_subtype(codec);
+        // SAFETY: a valid activation object from MFTEnum2/MFTEnumEx.
+        let transform: IMFTransform = unsafe { activate.ActivateObject()? };
 
         // Hardware decoders write GPU surfaces via the DXGI device manager. A
         // software decoder ignores (and may reject) SET_D3D_MANAGER, so skip it and
@@ -133,6 +187,7 @@ impl Decoder {
         }
 
         Ok(Self {
+            activate: activate.clone(),
             transform,
             input_id,
             output_id,
@@ -435,6 +490,12 @@ impl Decoder {
     }
 }
 
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        mft::shutdown(&self.activate);
+    }
+}
+
 /// Copy an NV12 image between buffers with independent row pitches AND
 /// independent surface heights: the chroma plane starts at `pitch * rows` where
 /// `rows` is each side's full surface height (1088-coded vs 1080-display).
@@ -526,36 +587,7 @@ pub fn can_decode_hw(codec: Codec) -> bool {
 }
 
 fn can_decode_with(codec: Codec, flags: MFT_ENUM_FLAG) -> bool {
-    super::encode::ensure_mf_startup();
-    let input_info = MFT_REGISTER_TYPE_INFO {
-        guidMajorType: MFMediaType_Video,
-        guidSubtype: input_subtype(codec),
-    };
-    let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
-    let mut count: u32 = 0;
-    // SAFETY: out-array/count pair per MFTEnumEx; we free the array below.
-    unsafe {
-        if MFTEnumEx(
-            MFT_CATEGORY_VIDEO_DECODER,
-            flags,
-            Some(&input_info),
-            None,
-            &mut activates,
-            &mut count,
-        )
-        .is_err()
-        {
-            return false;
-        }
-        if !activates.is_null() {
-            let slice = std::slice::from_raw_parts_mut(activates, count as usize);
-            for a in slice.iter_mut() {
-                let _ = a.take();
-            }
-            windows::Win32::System::Com::CoTaskMemFree(Some(activates as *const _));
-        }
-    }
-    count > 0
+    mft::any_listed(Role::Decoder, input_subtype(codec), flags)
 }
 
 /// The codecs this viewer advertises for negotiation (§3), preference order.
@@ -575,50 +607,6 @@ pub fn viewer_decodable() -> Vec<Codec> {
     }
     v.push(Codec::H264);
     v
-}
-
-/// Instantiate a decoder MFT for `subtype`. Prefer a hardware (DXVA) decoder for
-/// zero-copy GPU output; fall back to a software decoder (system-memory NV12,
-/// which the caller uploads to a texture) so machines with no GPU video decoder —
-/// VMs, basic-display adapters, some thin laptops — can still view. Returns the
-/// transform paired with whether it is hardware.
-fn enumerate_decoder(subtype: windows::core::GUID) -> Result<Option<(IMFTransform, bool)>, Error> {
-    let input_info = MFT_REGISTER_TYPE_INFO {
-        guidMajorType: MFMediaType_Video,
-        guidSubtype: subtype,
-    };
-    for (flags, is_hw) in [
-        (MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, true),
-        (MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, false),
-    ] {
-        let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
-        let mut count: u32 = 0;
-        // SAFETY: out-array/count pair per MFTEnumEx.
-        unsafe {
-            MFTEnumEx(
-                MFT_CATEGORY_VIDEO_DECODER,
-                flags,
-                Some(&input_info),
-                None,
-                &mut activates,
-                &mut count,
-            )?;
-        }
-        if count == 0 || activates.is_null() {
-            continue;
-        }
-        // SAFETY: `count` slots allocated.
-        let slice = unsafe { std::slice::from_raw_parts(activates, count as usize) };
-        let first = slice[0].clone();
-        unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(activates as *const _)) };
-        let Some(activate) = first else {
-            continue;
-        };
-        // SAFETY: valid activate.
-        let transform: IMFTransform = unsafe { activate.ActivateObject()? };
-        return Ok(Some((transform, is_hw)));
-    }
-    Ok(None)
 }
 
 fn set_decoder_input_type(
