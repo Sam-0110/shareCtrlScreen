@@ -155,6 +155,9 @@ HostState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     why: Option<String>,                      // blocked: "unsupported" | "disabled" | "policy"
                                               //          | "agent" | "view-only"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from: Option<u32>,                        // plan 10 §10 F3: the RTP timestamp (90 kHz, as
+                                              // sent) from which the video shows this state
 }
 /// Viewer → Host. Control only. Sent only to a host with `HostCaps::sas`.
 #[serde(rename = "sas")]
@@ -178,7 +181,16 @@ pub struct HostCaps { pub vpause: bool, pub sas: bool, pub lock: bool }
 ```
 
 `HostScreen` parses an unknown value as `normal`, and unknown `kind` / `why` strings are shown
-generically, so a later host can add values. Compatibility:
+generically, so a later host can add values.
+
+`from` (plan 10 §10 F3) is the transport's video mark (`Transport::video_mark`) taken when the
+message is made: every frame the host sent before has an earlier RTP timestamp, every frame after
+it this one or a later one, on every stream (one clock for all). Timestamps are compared in
+serial-number arithmetic (`hstate::video_at_or_after`, RFC 1982), which is right only within about
+6.6 hours, so a viewer compares with a mark only for `MARK_WINDOW` (60 s,
+`crates/engine/src/media/viewer.rs`). A host before F3 sends no `from` and a viewer reads its
+absence as such; a viewer before F3 ignores it (unknown fields parse), so it needs no capability
+of its own: `hstate` itself is sent only to a viewer with `Caps::hstate`. Compatibility:
 
 | Pair | Result |
 |---|---|
@@ -213,7 +225,19 @@ impl Engine {
   resumed main stream counts again from its first acquire or reinit, so its pre-pause state is
   never sent. The **transport thread** alone takes each change (`pending_hstate`) and queues one
   `hstate` for it (queued until the channel opens), only for a viewer with `Caps::hstate` — one
-  change is one message, in order, whichever streams took part. While `open_capture` waits on
+  change is one message, in order, whichever streams took part. Each carries the video mark of
+  its pass (`from`, F3). The mark is exact because a stream sends its frames into the transport's
+  queue before it records a state, and the transport takes the state before it drains that queue
+  whole in the same pass; and a stream encodes nothing while its screen is blocked. So every frame
+  from before a block went out before the `blocked`, and so before the mark of the `normal` that
+  ends it.
+- **Keyframe request on a still screen** (F3). The capture has no frame to answer it with, so the
+  loop asks the encoder for its last frame again (`VideoEncoder::encode_again`), as a keyframe and
+  under the usual 1 s keyframe gap, but only while that frame is still the screen: not after a
+  capture loss (it would be the screen from before a lock) and not on a new encoder.
+  Media Foundation re-feeds its converter's NV12 texture (no copy), OpenH264 its converted
+  picture, the mock its last frame; VideoToolbox, VA-API and NVENC keep the default (`None`: the
+  request waits for the next change, as before F3), on platforms that never report `blocked`. While `open_capture` waits on
   `Lost` (`host.rs:509-524`), the stream records `Blocked(NotSupported)` once, at the **second**
   refusal in a row (about 100 ms in), so a single transient refusal at open shows no card. A
   paused main stream does not acquire (`host.rs:869-874`).
@@ -233,10 +257,15 @@ impl Engine {
   so that a later show cannot repaint a picture from before the lock (`ViewOp::Show` repaints
   the held frame, `session/active.rs:37-48`), **and decode nothing until the next keyframe**:
   the control channel and video are not ordered against each other, so frames from before the
-  block can arrive after its end, and the host restarts with a keyframe (K5). When a block has
-  been over for 300 ms and no keyframe has come (it can arrive before `normal`, and is then
-  never shown), a loop whose video is on screen asks for one, at most once a second. Before
-  any present the loop reads the epoch again.
+  block can arrive after its end, and the host restarts with a keyframe (K5). With the host's
+  mark (F3, `HostBlock::resumed_from`, stored before the epoch moves) the loop skips every frame
+  before the mark, keyframes too, for `MARK_WINDOW`. A frame decoded while blocked is held, never
+  presented; at the block's end it is kept and shown when the keyframe it descends from is at or
+  after the mark and was taken within `MARK_WINDOW` (the host's restart keyframe arrived before
+  `normal`), and dropped otherwise. When a block has been over for 300 ms and no keyframe has
+  come, a loop whose video is on screen asks for one, at most once a second; the host answers on
+  a still screen too (above). A host without a mark gets the pre-F3 behaviour, and its pop-outs
+  are asked for a keyframe at once. Before any present the loop reads the epoch again.
 - **ActiveGate** (`session/active.rs`). A session's video is shown when it is on screen, ready,
   its link is not in trouble, no overlay is open in its window (`active.rs:5-8`) **and the host
   is not `blocked`**. `SessionView::set_host_blocked(bool)` follows `set_trouble`
@@ -1088,7 +1117,7 @@ across a pause idles on its unacknowledged frame.
 | K18 | `sas` and `lock` are honoured only for a session with control; `sas` at most once a second; `lock` is advertised only in `password` mode. |
 | K19 | An attachment the host is not waiting for is closed and detached by the reader; no section handle outlives its attachment. |
 | K20 | Nothing on `sct-transport` waits for the pipe. |
-| K21 | While the host is `blocked`, the viewer shows neither the main video nor a pop-out, and no frame from before the block is shown afterwards: not the one it held, and not one that arrives late (nothing older than the first keyframe after a block is decoded). Residual, plan 10 §10 F3: a **keyframe** from before the block that arrives only after its end cannot be told from the host's restart keyframe and is shown until that one comes; a present already under way when the block lands may finish. |
+| K21 | While the host is `blocked`, the viewer shows neither the main video nor a pop-out, and no frame from before the block is shown afterwards: not the one it held, and not one that arrives late. With a host that marks where the block's end starts in the video (plan 10 §10 F3), no frame before that mark is decoded after the end, keyframes included, and a picture decoded while blocked is shown after the end only when it descends from a keyframe at or after the mark. With a host before F3, nothing older than the first keyframe after a block is decoded, and a **keyframe** from before the block that arrives only after its end is shown until the restart keyframe comes. Either way, a present already under way when the block lands may finish. |
 | K22 | An agent capture thread creates its device after following the input desktop, on the output's adapter, and never duplicates again on a device created before a desktop switch. Every duplication is released before another of the same output is created, in the agent and in the host. |
 | K23 | The agent acts on "`Winlogon`, not locked" only after that state has held for the settle window (§3.5). While pending it starts no capture and injects no down. |
 | K24 | An input event `SendInput` did not insert is not counted as delivered, in the agent and in the host. The agent records as held only downs that were inserted. The host's ledger may over-count (it records every down it routed) but never under-counts, so `release_all` sends an up for every key that may be down. |

@@ -268,6 +268,43 @@ impl VideoEncoder for SoftwareEncoder {
             }
             _ => fill(&mut self.picture, &mut self.scratch, frame)?,
         }
+        self.encode_picture()
+    }
+
+    fn set_bitrate(&mut self, bps: u32) -> Result<(), CodecError> {
+        if bps == 0 {
+            return Err(CodecError::Unsupported("bitrate 0".into()));
+        }
+        if !self.initialized {
+            // Applied right after the first frame; that one frame uses the
+            // construction bitrate.
+            self.pending_bitrate = Some(bps);
+            return Ok(());
+        }
+        self.apply_bitrate(bps)
+    }
+
+    fn force_keyframe(&mut self) {
+        // Before initialisation the first frame is an IDR anyway.
+        if self.initialized {
+            self.inner.force_intra_frame();
+        }
+    }
+
+    /// `picture` still holds the last frame given, converted: nothing
+    /// writes it but `encode`.
+    fn encode_again(&mut self) -> Result<Option<Vec<EncodedUnit>>, CodecError> {
+        if !self.initialized {
+            return Ok(None);
+        }
+        self.inner.force_intra_frame();
+        self.encode_picture().map(Some)
+    }
+}
+
+impl SoftwareEncoder {
+    /// Encode `picture` as it stands.
+    fn encode_picture(&mut self) -> Result<Vec<EncodedUnit>, CodecError> {
         // Real capture times: the rate controller uses them to pace bits.
         let ts = Timestamp::from_millis(self.started.elapsed().as_millis() as u64);
         let (data, frame_type) = {
@@ -294,26 +331,6 @@ impl VideoEncoder for SoftwareEncoder {
             data,
             keyframe: frame_type == FrameType::IDR,
         }])
-    }
-
-    fn set_bitrate(&mut self, bps: u32) -> Result<(), CodecError> {
-        if bps == 0 {
-            return Err(CodecError::Unsupported("bitrate 0".into()));
-        }
-        if !self.initialized {
-            // Applied right after the first frame; that one frame uses the
-            // construction bitrate.
-            self.pending_bitrate = Some(bps);
-            return Ok(());
-        }
-        self.apply_bitrate(bps)
-    }
-
-    fn force_keyframe(&mut self) {
-        // Before initialisation the first frame is an IDR anyway.
-        if self.initialized {
-            self.inner.force_intra_frame();
-        }
     }
 }
 

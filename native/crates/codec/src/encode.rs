@@ -106,6 +106,10 @@ pub struct Encoder {
     frame_index: i64,
     /// GPU BGRA→NV12 converter (§5b — DDA gives BGRA, the encoder wants NV12).
     converter: crate::convert::Converter,
+    /// The converter's NV12 texture holds the last frame given to
+    /// [`encode`](Self::encode): it is written only there, and only once
+    /// that frame is converted.
+    converted: bool,
     /// Software path: staging NV12 texture for GPU→CPU readback (lazy).
     software: bool,
     context: ID3D11DeviceContext,
@@ -258,6 +262,7 @@ impl Encoder {
             _dxgi_mgr: dxgi_mgr,
             frame_index: 0,
             converter,
+            converted: false,
             software: !is_hw,
             context,
             device: device.clone(),
@@ -297,16 +302,34 @@ impl Encoder {
     /// loop (`METransformNeedInput` → `ProcessInput`, `METransformHaveOutput` →
     /// `ProcessOutput`), and returns any compressed access units produced.
     pub fn encode(&mut self, texture: &ID3D11Texture2D) -> Result<Vec<EncodedFrame>, Error> {
+        // BGRA (DDA) → NV12 (encoder input) on the GPU. A reference to the
+        // converter's own texture (a COM AddRef, no copy).
+        let nv12 = self.converter.convert_to_nv12(texture)?.clone();
+        self.converted = true;
+        self.encode_nv12(&nv12)
+    }
+
+    /// Encode the last frame given to [`encode`](Self::encode) again, as an
+    /// IDR (plans/10 §10 F3): the converter's NV12 texture still holds it,
+    /// so this converts and copies nothing. `None` before the first frame.
+    pub fn encode_again(&mut self) -> Result<Option<Vec<EncodedFrame>>, Error> {
+        if !self.converted {
+            return Ok(None);
+        }
+        self.force_keyframe();
+        let nv12 = self.converter.output().clone();
+        self.encode_nv12(&nv12).map(Some)
+    }
+
+    /// Feed one NV12 frame to the encoder and collect what it emits.
+    fn encode_nv12(&mut self, nv12: &ID3D11Texture2D) -> Result<Vec<EncodedFrame>, Error> {
         let duration = 10_000_000i64 * self.cfg.fps_den as i64 / self.cfg.fps_num.max(1) as i64;
         let sample_time = self.frame_index * duration;
         self.frame_index += 1;
 
-        // BGRA (DDA) → NV12 (encoder input) on the GPU.
-        let nv12 = self.converter.convert_to_nv12(texture)?;
         let sample = if self.software {
             // Software MFT reads CPU memory: read the NV12 back and wrap it.
-            let nv12 = nv12.clone();
-            self.readback_nv12_sample(&nv12, sample_time, duration)?
+            self.readback_nv12_sample(nv12, sample_time, duration)?
         } else {
             wrap_texture_sample(nv12, sample_time, duration)?
         };

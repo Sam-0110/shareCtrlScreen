@@ -7,6 +7,19 @@ use std::sync::Arc;
 use platform_api::{Codec, Frame, Platform, Presenter, VideoSurface};
 
 use crate::session::{serialize, Shared};
+use protocol::control::hstate::video_at_or_after;
+
+/// One received video frame, as the transport thread hands it to a viewer
+/// media loop.
+#[derive(Debug, Clone)]
+pub(crate) struct VideoUnit {
+    pub data: Vec<u8>,
+    pub keyframe: bool,
+    /// Its RTP timestamp as the host sent it (`transport::Inbound::Video`),
+    /// to compare with where the end of a block starts in the video
+    /// (`Shared::host_block`, plans/10 §10 F3).
+    pub rtp: u32,
+}
 
 /// What the viewer media thread needs.
 pub(crate) struct ViewerMedia {
@@ -43,11 +56,21 @@ const IDLE_REPAINT_INTERVAL: std::time::Duration = std::time::Duration::from_mil
 /// case sends no request; short enough that a still screen is not left black.
 const POST_BLOCK_KEYFRAME_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
+/// How long a viewer compares video with the host's mark at a block's end
+/// (plans/10 §10 F3), and how recent a picture decoded while blocked must be
+/// to be kept at that end. Far longer than any frame is in flight (str0m's
+/// send and reorder buffers hold seconds), so no late frame from before the
+/// block gets past it; far shorter than the 6.6 hours after which 32-bit RTP
+/// time compares the wrong way (`hstate::video_at_or_after`), which a lock
+/// left overnight, or a background tab whose video was paused that long,
+/// would otherwise reach.
+const MARK_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Viewer decode → present loop, with backlog catch-up, a keyframe watchdog and
 /// debounced view-size reports. The presenter and decoder are created here.
 pub(crate) fn viewer_media_loop(
     media: ViewerMedia,
-    video_rx: Receiver<(Vec<u8>, bool)>,
+    video_rx: Receiver<VideoUnit>,
     ctl_tx: Sender<Vec<u8>>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -103,6 +126,24 @@ pub(crate) fn viewer_media_loop(
     // Whether this loop has asked for that keyframe since the block ended
     // (for the log level only).
     let mut post_block_asked = false;
+    // Where the last block's end starts in the video, and when the end was
+    // seen, while no frame from after it has been taken (plans/10 §10 F3;
+    // the host's `hstate` mark). Frames before it show the screen from
+    // before the block — they were in flight when the end arrived — and are
+    // skipped, keyframes too, for `MARK_WINDOW`. `None` with a host that
+    // sends no mark (before F3), which leaves only "the next keyframe" to go
+    // by.
+    let mut resume_from: Option<(u32, std::time::Instant)> = None;
+    // The RTP time of the keyframe the decoder's pictures descend from (the
+    // last one it was given), and when it was given: a picture decoded while
+    // the host was blocked shows the screen after the block when that
+    // keyframe is at or after the block's end, and recent (F3).
+    let mut chain_from: Option<(u32, std::time::Instant)> = None;
+    // The held frame was kept at a block's end (F3) and has not been shown
+    // yet: the idle tick shows it. A pop-out's surface is shown by the
+    // transport thread, which asks for no repaint; the main video's gate
+    // asks for one itself when it shows.
+    let mut show_kept = false;
     // Tell the host what size we're actually displaying at, so it encodes to that
     // and we can present 1:1 (no resampling blur). Debounced: a drag-resize would
     // otherwise rebuild the host's encoder on every intermediate size.
@@ -125,30 +166,66 @@ pub(crate) fn viewer_media_loop(
     // repaint that follows the re-show, not by a cursor move. Compared at the
     // top of each pass (so even a block that ended before this loop looked
     // drops it) and again right before any present: a block can arrive while
-    // a pass waits for or decodes a frame.
+    // a pass waits for or decodes a frame. A frame decoded while the host is
+    // blocked is held too, never presented while that lasts, and only for the
+    // decision at the block's end (F3).
     let mut held_epoch = shared.host_block.epoch();
     while !stop.load(Ordering::SeqCst) {
         let epoch = shared.host_block.epoch();
         let host_blocked = epoch % 2 == 1;
         if epoch != held_epoch {
-            last_frame = None;
+            // Read after the epoch: this end's mark (`HostBlock::set`).
+            let mark = (!host_blocked)
+                .then(|| shared.host_block.resumed_from())
+                .flatten();
+            // The host's first frame after the block can arrive before the
+            // block's end does (video and the control channel are not
+            // ordered against each other); it is then decoded while still
+            // blocked, and held. With the host's mark it can be told from a
+            // frame from before the block: it descends from a keyframe at or
+            // after the mark. Then it is the picture to show — on a still
+            // screen nothing else would come (F3). Only for the end of the
+            // block it was decoded in: anything else that happened between
+            // two passes drops it. And only a recent one: a frame from before
+            // a long block was held all through it (`MARK_WINDOW`).
+            let keep = epoch == held_epoch + 1
+                && !host_blocked
+                && last_frame.is_some()
+                && mark.zip(chain_from).is_some_and(|(mark, (chain, at))| {
+                    at.elapsed() < MARK_WINDOW && video_at_or_after(chain, mark)
+                });
             held_epoch = epoch;
-            // The control channel and video are not ordered against each
-            // other. Frames encoded before the block can still be in flight
-            // (the host's pacer, the network, this queue) when the block's end
-            // has already arrived, and decoding them would show the screen
-            // from before the lock after it (K21; seen on a slow machine,
-            // where they came a second late). The host starts again with a
-            // keyframe (10a K5), so nothing older than the next keyframe is
-            // decoded: the catch-up state below skips deltas and asks for a
-            // keyframe, at most once a second, until one comes.
-            awaiting_keyframe = true;
-            // The other order: that keyframe can arrive before the block's
-            // end does, and is then decoded while still blocked, so never
-            // shown. On a still screen nothing would follow it. The idle tick
-            // asks for another once the block has been over for a moment.
-            block_ended_at = (!host_blocked).then(std::time::Instant::now);
             post_block_asked = false;
+            if keep {
+                tracing::info!(
+                    "viewer: the host's first frame after its screen came back arrived first; \
+                     showing it"
+                );
+                resume_from = None;
+                block_ended_at = None;
+                show_kept = true;
+            } else {
+                last_frame = None;
+                show_kept = false;
+                // Frames encoded before the block can still be in flight
+                // (the host's pacer, the network, this queue) when the
+                // block's end has already arrived, and decoding them would
+                // show the screen from before the lock after it (K21; seen on
+                // a slow machine, where they came a second late). With the
+                // host's mark they are skipped by their timestamps; without
+                // it, nothing older than the next keyframe is decoded (the
+                // host starts again with one, 10a K5). Either way the
+                // catch-up state below skips deltas and asks for a keyframe,
+                // at most once a second, until one comes.
+                awaiting_keyframe = true;
+                resume_from = mark.map(|m| (m, std::time::Instant::now()));
+                // The idle tick asks for a keyframe once the block has been
+                // over for a moment and none came: on a still screen the
+                // host's restart keyframe may have been the frame that
+                // arrived first, decoded while blocked and, without a mark,
+                // dropped.
+                block_ended_at = (!host_blocked).then(std::time::Instant::now);
+            }
         }
         if owes_show && !host_blocked {
             owes_show = !show_unless_blocked(surface.as_ref(), &shared);
@@ -220,12 +297,31 @@ pub(crate) fn viewer_media_loop(
                 // Batch-drain the queue, then CATCH UP instead of falling behind
                 // (the AnyDesk property): software decode at ~20-30ms/frame can
                 // never out-decode a backlog, so latency would compound forever.
-                let mut pending: Vec<(Vec<u8>, bool)> = vec![first];
+                let mut pending: Vec<VideoUnit> = vec![first];
                 while let Ok(next) = video_rx.try_recv() {
                     pending.push(next);
                 }
+                // After a block's end, frames from before it (F3); none is
+                // still in flight after `MARK_WINDOW`.
+                if resume_from.is_some_and(|(_, since)| since.elapsed() >= MARK_WINDOW) {
+                    resume_from = None;
+                }
+                if let Some((mark, _)) = resume_from {
+                    let before = pending.len();
+                    pending.retain(|u| video_at_or_after(u.rtp, mark));
+                    let late = before - pending.len();
+                    if late > 0 {
+                        skipped += late as u64;
+                        tracing::debug!(
+                            "viewer: skipped {late} frame(s) from before the host's screen came back"
+                        );
+                    }
+                    if pending.is_empty() {
+                        continue;
+                    }
+                }
 
-                if let Some(k) = pending.iter().rposition(|(_, kf)| *kf) {
+                if let Some(k) = pending.iter().rposition(|u| u.keyframe) {
                     // A keyframe is queued: decoding from the NEWEST one is
                     // always valid — everything older is pure latency. Skip it.
                     if k > 0 {
@@ -233,8 +329,12 @@ pub(crate) fn viewer_media_loop(
                         tracing::debug!("viewer: catch-up — skipped {k} stale frame(s)");
                     }
                     pending.drain(..k);
+                    chain_from = Some((pending[0].rtp, std::time::Instant::now()));
                     awaiting_keyframe = false;
                     block_ended_at = None;
+                    // At or after the mark (filtered above): later frames of
+                    // the stream come after it.
+                    resume_from = None;
                 } else if awaiting_keyframe {
                     // Deltas can't decode until the requested IDR arrives.
                     skipped += pending.len() as u64;
@@ -266,8 +366,9 @@ pub(crate) fn viewer_media_loop(
                 // Drop the held frame FIRST: it borrows the decoder's surface,
                 // which the next `decode` overwrites (D11).
                 last_frame = None;
+                show_kept = false;
                 let count = pending.len();
-                let mut pending = pending.into_iter();
+                let mut pending = pending.into_iter().map(|u| (u.data, u.keyframe));
                 // All but the newest are reference-only: decode to carry the
                 // decoder's references forward, present nothing.
                 for _ in 1..count {
@@ -325,10 +426,12 @@ pub(crate) fn viewer_media_loop(
                                 );
                             }
                             last_cursor = cursor;
-                            // Decoded while blocked (in flight from before) or
-                            // across a change: kept for its references only,
-                            // never held.
-                            if !host_blocked && !block_changed {
+                            // Held in this pass's epoch. Decoded while
+                            // blocked: held only for the decision at the
+                            // block's end (F3, top of the loop), never
+                            // presented until then. Across a change: kept for
+                            // its references only, never held.
+                            if !block_changed {
                                 last_frame = Some(frame);
                             }
                         }
@@ -340,13 +443,21 @@ pub(crate) fn viewer_media_loop(
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // A block (or a block and its end) may have come while this
+                // pass waited: the top of the loop decides first what the
+                // held frame is (K21, F3), and a repaint asked for meanwhile
+                // stays asked for until the next tick.
+                if shared.host_block.epoch() != held_epoch {
+                    continue;
+                }
                 // No new frame arrived. Repaint the LAST decoded frame when
                 // either the cursor moved (D11 — keep the local pointer tracking
                 // on a static screen) or a one-shot repaint was requested (D12 —
                 // the surface was just re-shown, e.g. Settings closed, and would
                 // otherwise stay black until the next frame). `swap` reads and
                 // clears the request atomically so it fires exactly once.
-                let repaint = shared.repaint_requested.swap(false, Ordering::SeqCst);
+                let repaint = shared.repaint_requested.swap(false, Ordering::SeqCst)
+                    | std::mem::take(&mut show_kept);
                 // The block is over and no keyframe has come since (see the
                 // top of the loop): ask for one, so a still screen does not
                 // stay black. The host defers a request that follows its own
@@ -374,13 +485,10 @@ pub(crate) fn viewer_media_loop(
                     }));
                     last_kf_req = std::time::Instant::now();
                 }
-                // Looked at again: a block (or a block and its end) may have
-                // come while this pass waited, and the re-show's repaint
-                // must not find the frame from before it (K21).
-                if shared.host_block.epoch() != held_epoch {
-                    last_frame = None;
-                }
                 match &last_frame {
+                    // Held while blocked (F3): not presented until the block's
+                    // end keeps it.
+                    Some(_) if host_blocked => {}
                     Some(frame) => {
                         let (cursor, shape) = current_cursor(&shared, surface.as_ref());
                         let shown = view.as_ref().is_none_or(|v| v.is_shown());

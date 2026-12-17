@@ -345,12 +345,27 @@ fn media_foundation_output_has_the_engine_shape() {
         } else {
             "software"
         };
+        // F3: nothing to encode again before the first frame.
+        let none = enc
+            .encode_again()
+            .unwrap_or_else(|e| panic!("Media Foundation {c:?} ({which}) encode again: {e}"));
+        assert!(none.is_none(), "{c:?} ({which}): no frame was given yet");
         let s = record_mf_session(&dev, &mut enc, 640, 360)
             .unwrap_or_else(|e| panic!("Media Foundation {c:?} ({which}) session: {e}"));
         match shape::check_session(c, &s) {
             Ok(shape) => eprintln!("Media Foundation {c:?} ({which}): {shape:?}"),
             Err(e) => panic!("Media Foundation {c:?} ({which}): {e}"),
         }
+        // F3: a still screen's answer to a keyframe request — the last frame
+        // again, as a keyframe, from the converter's texture.
+        let again = enc
+            .encode_again()
+            .unwrap_or_else(|e| panic!("Media Foundation {c:?} ({which}) encode again: {e}"))
+            .unwrap_or_else(|| panic!("{c:?} ({which}): the session gave frames"));
+        assert!(
+            again.iter().any(|u| u.keyframe),
+            "Media Foundation {c:?} ({which}): encoding the last frame again gave no keyframe"
+        );
     }
 }
 

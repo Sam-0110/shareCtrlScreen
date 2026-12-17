@@ -12,6 +12,7 @@ use platform_api::{InputInjector, Platform, Rect, VideoSurface};
 use protocol::SignalData;
 
 use super::{serialize, Shared, DESIRED_BITRATE};
+use crate::media::viewer::VideoUnit;
 
 /// Apply one bandwidth estimate to the host's rate state. Shared by the real
 /// str0m estimate and (under the `test-hooks` feature) an injected one, so both
@@ -77,7 +78,7 @@ pub(super) struct Driver {
     /// Host: encoded AUs to send, tagged with their video stream slot.
     pub(super) frame_rx: Option<Receiver<(u8, Vec<u8>, bool)>>,
     /// Viewer: reassembled AUs (+ keyframe flag) out to the decode/render thread.
-    pub(super) video_tx: Option<Sender<(Vec<u8>, bool)>>,
+    pub(super) video_tx: Option<Sender<VideoUnit>>,
     /// Host: injection gate (Some ⇒ this side injects remote input).
     pub(super) inject: Option<Arc<AtomicBool>>,
     /// Host: serialized cursor updates to send on the cursor channel.
@@ -381,10 +382,15 @@ pub(super) fn transport_driver(d: Driver) {
 
     let mut buf = [0u8; 2048];
     let mut video_count: u64 = 0;
-    // Test hook (`Shared::replay_video`): the main stream's delta frames since
-    // its last keyframe, newest last, a few at most.
+    // Test hook (`Shared::replay_video`): the main stream's last keyframe and
+    // the newest few deltas since, in order.
     #[cfg(feature = "test-hooks")]
-    let mut recent_deltas: std::collections::VecDeque<Vec<u8>> = Default::default();
+    let mut recent_frames: std::collections::VecDeque<VideoUnit> = Default::default();
+    // Test hook (`Shared::hold_hstate_ms`): `hstate` messages being held
+    // back, with when each is due, oldest first.
+    #[cfg(feature = "test-hooks")]
+    let mut held_hstate: std::collections::VecDeque<(std::time::Instant, Vec<u8>)> =
+        Default::default();
     while !stop.load(Ordering::SeqCst) {
         // Test hook: a link that dies right now, as a dead network would
         // make it (the loopback has no network to cut).
@@ -397,8 +403,8 @@ pub(super) fn transport_driver(d: Driver) {
         #[cfg(feature = "test-hooks")]
         if shared.replay_video.swap(false, Ordering::SeqCst) {
             if let Some(tx) = &video_tx {
-                for au in recent_deltas.iter() {
-                    let _ = tx.send((au.clone(), false));
+                for unit in recent_frames.iter() {
+                    let _ = tx.send(unit.clone());
                     shared.replayed_video.fetch_add(1, Ordering::SeqCst);
                 }
             }
@@ -576,8 +582,29 @@ pub(super) fn transport_driver(d: Driver) {
         // Only this thread takes changes, so they go out once each, in order;
         // queued like everything else until the channel opens.
         if let Some(h) = &host {
-            if let Some(msg) = crate::media::host::pending_hstate(&shared, h.hstate) {
+            // Stamped with where it starts in the video (F3): every frame
+            // sent before it, by an earlier pass, is before the mark; the
+            // frames drained below, and every one after, are at or after it.
+            if let Some(msg) =
+                crate::media::host::pending_hstate(&shared, h.hstate, || tp.video_mark())
+            {
+                #[cfg(not(feature = "test-hooks"))]
                 ctl.send(msg, |b| tp.send_ctl(b));
+                #[cfg(feature = "test-hooks")]
+                {
+                    let hold = shared.hold_hstate_ms.load(Ordering::SeqCst);
+                    let due = std::time::Instant::now() + std::time::Duration::from_millis(hold);
+                    held_hstate.push_back((due, msg));
+                }
+            }
+            #[cfg(feature = "test-hooks")]
+            while held_hstate
+                .front()
+                .is_some_and(|(due, _)| *due <= std::time::Instant::now())
+            {
+                if let Some((_, msg)) = held_hstate.pop_front() {
+                    ctl.send(msg, |b| tp.send_ctl(b));
+                }
             }
         }
         if let Some(frame_rx) = &frame_rx {
@@ -765,6 +792,7 @@ pub(super) fn transport_driver(d: Driver) {
                             data,
                             keyframe,
                             contiguous,
+                            rtp,
                         } => {
                             let i = usize::from(slot);
                             if i >= MAX_STREAMS {
@@ -808,20 +836,26 @@ pub(super) fn transport_driver(d: Driver) {
                                     continue; // NEVER feed a broken delta
                                 }
                             }
+                            let unit = VideoUnit {
+                                data,
+                                keyframe,
+                                rtp,
+                            };
                             if slot == 0 {
-                                // Test hook: remember the deltas since the
-                                // last keyframe (see `recent_deltas`).
+                                // Test hook: remember the last keyframe and
+                                // the newest deltas since (`recent_frames`).
                                 #[cfg(feature = "test-hooks")]
-                                if keyframe {
-                                    recent_deltas.clear();
-                                } else {
-                                    if recent_deltas.len() == 8 {
-                                        recent_deltas.pop_front();
+                                {
+                                    if keyframe {
+                                        recent_frames.clear();
+                                    } else if recent_frames.len() == 8 {
+                                        // The keyframe stays first.
+                                        recent_frames.remove(1);
                                     }
-                                    recent_deltas.push_back(data.clone());
+                                    recent_frames.push_back(unit.clone());
                                 }
                                 if let Some(tx) = &video_tx {
-                                    let _ = tx.send((data, keyframe));
+                                    let _ = tx.send(unit);
                                 }
                             } else {
                                 // A pop-out stream: to its window, if open yet
@@ -829,7 +863,7 @@ pub(super) fn transport_driver(d: Driver) {
                                 let tx =
                                     shared.popouts.lock().get(&slot).map(|p| p.video_tx.clone());
                                 if let Some(tx) = tx {
-                                    let _ = tx.send((data, keyframe));
+                                    let _ = tx.send(unit);
                                 }
                             }
                         }
@@ -1070,13 +1104,20 @@ pub(super) fn transport_driver(d: Driver) {
                                 // (the gate) nor a pop-out — and no frame from
                                 // before is repainted after (K21,
                                 // `Shared::host_block`). The UI shows why.
-                                Ok(protocol::ControlMsg::HostState { screen, kind, why }) => {
+                                Ok(protocol::ControlMsg::HostState {
+                                    screen,
+                                    kind,
+                                    why,
+                                    from,
+                                }) => {
                                     if !host_side {
                                         let blocked = screen == protocol::HostScreen::Blocked;
                                         // First the record the present loops
                                         // read, then the gate: a show the gate
-                                        // queues finds the held frame dropped.
-                                        let changed = shared.host_block.set(blocked);
+                                        // queues finds the held frame dropped,
+                                        // or, at a block's end, the host's
+                                        // first frame after it kept (F3).
+                                        let changed = shared.host_block.set(blocked, from);
                                         if let Some(v) = &view {
                                             v.set_host_blocked(blocked);
                                         }
@@ -1087,11 +1128,21 @@ pub(super) fn transport_driver(d: Driver) {
                                         } else if changed && !link_trouble {
                                             // Back: show the pop-outs (link
                                             // trouble keeps them hidden; its
-                                            // end shows them) and ask for
-                                            // fresh pictures, as the held
-                                            // ones are gone.
+                                            // end shows them). A host that
+                                            // marks where the end starts in
+                                            // the video (F3) is asked for
+                                            // nothing: each window keeps the
+                                            // host's first frame after the
+                                            // block, or asks itself when it
+                                            // has none (as the main video
+                                            // does). An older host is asked
+                                            // for fresh pictures at once, as
+                                            // the held ones are gone.
                                             for (slot, s) in popout_slots(&shared) {
                                                 s.show();
+                                                if from.is_some() {
+                                                    continue;
+                                                }
                                                 ctl.send(
                                                     serialize(
                                                         &protocol::ControlMsg::KeyframeRequest {

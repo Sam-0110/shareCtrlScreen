@@ -703,9 +703,9 @@ impl Engine {
         }
     }
 
-    /// Hand viewer session `id`'s most recent main-stream delta frames to its
-    /// media loop once more: video that arrives later than the control
-    /// channel, as on a slow link.
+    /// Hand viewer session `id`'s last main-stream keyframe and the newest
+    /// deltas since to its media loop once more: video that arrives later
+    /// than the control channel, as on a slow link.
     #[doc(hidden)]
     pub fn test_replay_viewer_video(&self, id: SessionId) {
         let reg = self.reg.lock();
@@ -723,6 +723,17 @@ impl Engine {
             .get(&id)
             .and_then(|v| v.session.as_ref())
             .map_or(0, |s| s.replayed_video())
+    }
+
+    /// Make the host session hold every `hstate` it sends back `ms`
+    /// milliseconds, so the video after a block's end arrives before the
+    /// end does.
+    #[doc(hidden)]
+    pub fn test_hold_host_state(&self, ms: u64) {
+        self.with_host_session(|s| {
+            s.hold_host_state(ms);
+            Some(())
+        });
     }
 
     /// Make every viewer session's start wait `ms` before building anything,

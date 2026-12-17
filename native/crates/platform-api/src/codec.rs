@@ -106,6 +106,19 @@ pub trait VideoEncoder {
     fn set_bitrate(&mut self, bps: u32) -> Result<(), CodecError>;
     /// Make the next encoded frame an IDR. Best effort, never fails.
     fn force_keyframe(&mut self);
+    /// Encode the last frame given to [`encode`](Self::encode) again, as an
+    /// IDR: the host's answer to a keyframe request while its screen is
+    /// still, when the capture has no new frame to give (plans/10 §10 F3).
+    /// Without it the viewer waits for the screen to change. `Ok(None)` when
+    /// there is no such frame (nothing encoded yet) or this backend does not
+    /// keep it; the host then waits for the next change. The caller decides
+    /// whether that frame is still the screen: after a capture loss it is not.
+    ///
+    /// Default: `Ok(None)`. Kept by the backends that serve a host whose
+    /// screen can be blocked (Media Foundation, OpenH264) and the mock.
+    fn encode_again(&mut self) -> Result<Option<Vec<EncodedUnit>>, CodecError> {
+        Ok(None)
+    }
 }
 
 /// Low-latency decoder (no reorder buffer: the encoder never reorders).

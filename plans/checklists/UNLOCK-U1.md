@@ -4,7 +4,10 @@ Device-only. The loopback suite proves the wire, the engine and the viewer's hid
 capture (`crates/engine/tests/loopback.rs`: `a_locked_host_screen_is_explained_and_comes_back_by_itself`,
 `a_frame_from_before_the_lock_is_never_shown_again`,
 `connecting_to_an_already_locked_host_explains_the_missing_picture`,
-`a_popout_speaks_for_the_host_while_the_main_stream_is_paused`). What only a real Windows
+`a_popout_speaks_for_the_host_while_the_main_stream_is_paused`; for plans/10 §10 F3
+`video_from_before_the_lock_that_arrives_after_it_is_not_shown`,
+`the_hosts_first_frame_after_a_lock_is_shown_when_it_arrives_first` and
+`a_still_monitor_in_a_popout_window_shows_its_picture`). What only a real Windows
 host can show: that `OpenInputDesktop` is refused with *access denied* while the lock screen or a
 UAC prompt is up (the one signal `DdaCapture` reports as `Blocked`), that it is **not** refused
 in a disconnected session, and that the picture returns by itself after a local unlock.
@@ -44,6 +47,13 @@ Nothing here may show a key, a typed character or a pointer position in either l
      - [ ] B on **macOS** (CAMetalLayer).
      - [ ] B on **Linux** (X11; and Wayland if available).
 5. [ ] Repeat steps 2–4 once more: it is reliable, not a one-shot.
+6. A still screen after the unlock (plans/10 §10 F3). Unlock H with the mouse and keyboard
+   still afterwards and nothing animating on H's desktop (no clock with seconds, no video).
+   - [ ] B shows H's desktop within about a second and keeps showing it, without anyone
+     touching H — never a black video area until H's mouse moves.
+   - [ ] B's log has no `viewer: still no keyframe since the host's screen came back` line (a
+     debug line; run B with `RUST_LOG=engine=debug`). One `viewer: no keyframe since the host's
+     screen came back — requesting one` is fine; H then answers it from its still screen.
 
 ## 2. Connecting to a host that is already locked
 1. Lock H (Win+L). Wait for its screen to show the lock screen.
@@ -109,3 +119,8 @@ Nothing here may show a key, a typed character or a pointer position in either l
    - [ ] B behaves as before this change (black or frozen picture, no message, no error).
 2. B on v2.3.3, H on this version: lock H.
    - [ ] B behaves as before; H's log has no error about an unknown capability.
+3. B and H on the U1 build from before plans/10 §10 F3 against this version, each way round:
+   lock and unlock H.
+   - [ ] The message and the picture's return work as in §1 (the `hstate` mark is ignored by
+     the older viewer; an older host sends none, and the viewer falls back to the next
+     keyframe).

@@ -184,6 +184,43 @@ fn forced_keyframe_arrives_on_the_next_frame() {
     );
 }
 
+/// F3: on a still screen the host answers a keyframe request by encoding
+/// the last frame again — an IDR that decodes on its own, in a fresh
+/// decoder, to that frame.
+#[test]
+fn the_last_frame_is_encoded_again_as_a_self_contained_keyframe() {
+    let Some(h264) = openh264() else { return };
+    let (w, h) = (160usize, 96usize);
+    let mut enc = SoftwareEncoder::new(&h264, cfg(w as u32, h as u32), None).unwrap();
+    assert!(
+        enc.encode_again().unwrap().is_none(),
+        "nothing to encode again before the first frame"
+    );
+    let mut last = Vec::new();
+    for t in 0..4 {
+        last = screen_bgra(w, h, t);
+        enc.encode(&Frame::bgra(w as u32, h as u32, &last, w * 4))
+            .unwrap();
+    }
+    let units = enc.encode_again().unwrap().expect("a frame was given");
+    assert_eq!(units.len(), 1);
+    assert!(units[0].keyframe, "{:?}", nal_types(&units[0]));
+    let mut dec = SoftwareDecoder::new(&h264, Codec::H264, 1920, 1080).unwrap();
+    let pic = dec
+        .decode(&units[0].data, true, 0)
+        .unwrap()
+        .expect("an IDR decodes on its own");
+    let (y, stride) = decoded_luma(&pic);
+    let mad = luma_mad(&y, stride, &reference_luma(&last, w, h), w, w, h);
+    assert!(mad < 4.0, "luma error {mad:.2}: not the last frame");
+    // The stream goes on with deltas.
+    let next = screen_bgra(w, h, 4);
+    let units = enc
+        .encode(&Frame::bgra(w as u32, h as u32, &next, w * 4))
+        .unwrap();
+    assert!(units.iter().all(|u| !u.keyframe));
+}
+
 #[test]
 fn nv12_input_cropping_and_scaling() {
     let Some(h264) = openh264() else { return };

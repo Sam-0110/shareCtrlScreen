@@ -128,16 +128,23 @@ pub(crate) struct Shared {
     #[cfg(feature = "test-hooks")]
     pub sever: AtomicBool,
     /// Test hook (`test-hooks` feature only): ask a viewer session's transport
-    /// to hand the main stream's most recent delta frames to the media loop
-    /// once more, as frames that arrive late would come: a loopback test's way
-    /// to have video from before a block arrive after it. Never written in a
-    /// shipping build.
+    /// to hand the main stream's last keyframe and the newest deltas since to
+    /// the media loop once more, as frames that arrive late would come: a
+    /// loopback test's way to have video from before a block arrive after it.
+    /// Never written in a shipping build.
     #[cfg(feature = "test-hooks")]
     pub replay_video: AtomicBool,
     /// Test hook (`test-hooks` feature only): how many frames `replay_video`
     /// has handed on.
     #[cfg(feature = "test-hooks")]
     pub replayed_video: AtomicU32,
+    /// Test hook (`test-hooks` feature only): a host session's transport
+    /// holds every `hstate` back this many milliseconds (stamped when it was
+    /// due, sent late, in order): a loopback test's way to have the video
+    /// after a block's end arrive before the end does, as it can on a real
+    /// link. 0: sent at once. Never written in a shipping build.
+    #[cfg(feature = "test-hooks")]
+    pub hold_hstate_ms: AtomicU64,
 }
 
 /// Viewer: the host's `blocked` state as the present loops see it
@@ -145,29 +152,58 @@ pub(crate) struct Shared {
 /// not run between a block and its end still sees that one happened: the
 /// frame it holds predates the block and must never be repainted, even if
 /// the block is already over when the loop next looks. Odd = blocked.
+///
+/// With it, where the last block's end starts in the video (`hstate`'s
+/// `from`, plans/10 §10 F3), when the host said: a frame at or after it shows
+/// the screen after the block, one before it the screen before.
 #[derive(Debug, Default)]
-pub(crate) struct HostBlock(AtomicU64);
+pub(crate) struct HostBlock {
+    epoch: AtomicU64,
+    /// The last end's `from`: [`MARK_SET`] with the mark in the low 32 bits,
+    /// or 0 when that `hstate` carried none (a host before F3).
+    resumed_from: AtomicU64,
+}
+
+/// [`HostBlock::resumed_from`] holds a mark.
+const MARK_SET: u64 = 1 << 32;
 
 impl HostBlock {
-    /// Record the host's state. Returns whether it changed. Written by the
+    /// Record the host's state, and for its end where that starts in the
+    /// video, if the host said. Returns whether it changed. Written by the
     /// session's transport thread only; the loops only read.
-    pub(crate) fn set(&self, blocked: bool) -> bool {
+    pub(crate) fn set(&self, blocked: bool, from: Option<u32>) -> bool {
+        if !blocked && self.blocked() {
+            // Before the epoch moves: a loop that sees the new epoch then
+            // reads this end's mark (or a later one's, whose epoch it will
+            // see next), never the one before.
+            let mark = from.map_or(0, |t| MARK_SET | u64::from(t));
+            self.resumed_from.store(mark, Ordering::SeqCst);
+        }
         // A compare-exchange loop, not `fetch_update`: that name is deprecated
         // from Rust 1.100, and its replacement is newer than the workspace's
         // minimum toolchain (`rust-version`).
-        let mut v = self.0.load(Ordering::SeqCst);
+        let mut v = self.epoch.load(Ordering::SeqCst);
         loop {
             if blocked == (v % 2 == 1) {
                 return false;
             }
             match self
-                .0
+                .epoch
                 .compare_exchange_weak(v, v + 1, Ordering::SeqCst, Ordering::SeqCst)
             {
                 Ok(_) => return true,
                 Err(now) => v = now,
             }
         }
+    }
+
+    /// Where the last block's end starts in the video; `None` when the host
+    /// did not say (one before plans/10 F3) or no block has ended. Read after
+    /// [`epoch`](Self::epoch) shows the end.
+    pub(crate) fn resumed_from(&self) -> Option<u32> {
+        let v = self.resumed_from.load(Ordering::SeqCst);
+        // The low 32 bits are the mark itself.
+        (v & MARK_SET != 0).then_some(v as u32)
     }
 
     pub(crate) fn blocked(&self) -> bool {
@@ -177,7 +213,7 @@ impl HostBlock {
     /// Changes so far: a frame held at one epoch may be shown only while
     /// the epoch is still the same.
     pub(crate) fn epoch(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
+        self.epoch.load(Ordering::SeqCst)
     }
 }
 
@@ -210,7 +246,7 @@ pub(crate) struct ViewerPopout {
     /// Its own present-loop state (cursor, repaint); shares the cursor images.
     pub shared: Arc<Shared>,
     /// Reassembled AUs for its decoder.
-    pub video_tx: Sender<(Vec<u8>, bool)>,
+    pub video_tx: Sender<crate::media::viewer::VideoUnit>,
     pub surface: Arc<dyn platform_api::VideoSurface>,
     pub stop: Arc<AtomicBool>,
     pub threads: Vec<JoinHandle<()>>,
@@ -812,7 +848,7 @@ pub(crate) fn start_viewer(engine: &Engine, id: SessionId, offer_sdp: String) {
     let stop = Arc::new(AtomicBool::new(false));
     let (signal_tx, signal_rx) = std::sync::mpsc::channel::<SignalData>();
     let (ctl_tx, ctl_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let (video_tx, video_rx) = std::sync::mpsc::channel::<(Vec<u8>, bool)>();
+    let (video_tx, video_rx) = std::sync::mpsc::channel::<crate::media::viewer::VideoUnit>();
 
     let mut rtc = str0m::Rtc::new(Instant::now());
     let ice = ice::ice_config_from(engine);
@@ -1405,7 +1441,7 @@ pub(crate) fn open_viewer_popout(
     // watcher carries the latter over, so a dead session never leaves a
     // pop-out presenting).
     let loop_stop = Arc::new(AtomicBool::new(false));
-    let (video_tx, video_rx) = std::sync::mpsc::channel::<(Vec<u8>, bool)>();
+    let (video_tx, video_rx) = std::sync::mpsc::channel::<crate::media::viewer::VideoUnit>();
     let (input_tx, input_rx) = std::sync::mpsc::channel::<VideoInput>();
     let mut threads = Vec::new();
     let watcher = {
@@ -1609,6 +1645,11 @@ impl Session {
     /// How many frames [`replay_video`](Self::replay_video) has handed on.
     pub(crate) fn replayed_video(&self) -> u32 {
         self.shared.replayed_video.load(Ordering::SeqCst)
+    }
+
+    /// Hold every `hstate` this session sends back `ms` milliseconds.
+    pub(crate) fn hold_host_state(&self, ms: u64) {
+        self.shared.hold_hstate_ms.store(ms, Ordering::SeqCst);
     }
 }
 

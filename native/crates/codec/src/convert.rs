@@ -154,4 +154,10 @@ impl Converter {
 
         Ok(&self.nv12)
     }
+
+    /// The NV12 output texture: what the last
+    /// [`convert_to_nv12`](Self::convert_to_nv12) wrote, until the next one.
+    pub(crate) fn output(&self) -> &ID3D11Texture2D {
+        &self.nv12
+    }
 }

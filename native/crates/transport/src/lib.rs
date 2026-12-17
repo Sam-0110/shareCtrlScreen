@@ -32,6 +32,12 @@ pub use std::time::Instant;
 pub use str0m::net::{Protocol, Receive, Transmit};
 pub use str0m::{Candidate, IceConnectionState};
 
+/// The RTP clock of every video payload format this transport carries
+/// (H.264: RFC 6184 §8.2.1; H.265: RFC 7798 §7.1; AV1: the AOM "RTP Payload
+/// Format for AV1" §7.1 — all "MUST be 90000"): the unit of
+/// [`Transport::video_mark`] and of [`Inbound::Video`]'s `rtp`.
+pub const VIDEO_CLOCK_HZ: u32 = 90_000;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("str0m: {0}")]
@@ -99,6 +105,10 @@ pub enum Inbound {
         data: Vec<u8>,
         keyframe: bool,
         contiguous: bool,
+        /// The frame's RTP timestamp as the host sent it (the 90 kHz clock,
+        /// 32 bits, wrapping), to compare with a [`Transport::video_mark`]
+        /// the host sent on the ctl channel.
+        rtp: u32,
     },
     /// The remote peer asked us (the host) for a keyframe (PLI/FIR over RTCP)
     /// on video stream `slot`.
@@ -131,8 +141,53 @@ pub struct Transport {
     /// Negotiated video payload type + clock per slot, resolved lazily on first
     /// send once the SDP answer is in (the remote PTs aren't known before that).
     video_pt: Vec<Option<(Pt, Frequency)>>,
-    /// Monotonic origin for RTP media timestamps.
-    media_start: Instant,
+    /// The RTP time of every video stream.
+    video_clock: VideoClock,
+}
+
+/// The RTP time of the host's video streams: [`VIDEO_CLOCK_HZ`] ticks since
+/// the transport was made, shared by every stream so one
+/// [`Transport::video_mark`] holds for all of them.
+#[derive(Debug, Clone, Copy)]
+struct VideoClock {
+    start: Instant,
+    /// The latest timestamp given to a frame; `None` before the first.
+    last: Option<u64>,
+    /// No frame is given an earlier timestamp than this (the last mark); 0
+    /// until a mark is taken.
+    floor: u64,
+}
+
+impl VideoClock {
+    fn new(start: Instant) -> Self {
+        Self {
+            start,
+            last: None,
+            floor: 0,
+        }
+    }
+
+    fn ticks(&self, now: Instant) -> u64 {
+        let elapsed = now.saturating_duration_since(self.start);
+        (elapsed.as_micros() as u64) * u64::from(VIDEO_CLOCK_HZ) / 1_000_000
+    }
+
+    /// The timestamp of a frame sent at `now`: the wall clock, but never
+    /// before the last mark — the frame was sent after it.
+    fn stamp(&mut self, now: Instant) -> u64 {
+        let t = self.ticks(now).max(self.floor);
+        self.last = Some(self.last.map_or(t, |last| last.max(t)));
+        t
+    }
+
+    /// A mark at `now`: after every timestamp given so far, and the floor
+    /// of every one given from now on.
+    fn mark(&mut self, now: Instant) -> u64 {
+        let t = self.ticks(now);
+        let mark = self.last.map_or(t, |last| t.max(last + 1));
+        self.floor = mark;
+        mark
+    }
 }
 
 impl Transport {
@@ -146,7 +201,7 @@ impl Transport {
             bulk: None,
             video_mids: Vec::new(),
             video_pt: Vec::new(),
-            media_start: Instant::now(),
+            video_clock: VideoClock::new(Instant::now()),
         }
     }
 
@@ -220,16 +275,34 @@ impl Transport {
             return Ok(());
         };
 
+        // Every video payload format's clock is 90 kHz, the unit of the
+        // shared video clock (`VIDEO_CLOCK_HZ`).
+        debug_assert_eq!(freq.get(), VIDEO_CLOCK_HZ);
         let now = Instant::now();
-        let elapsed = now.saturating_duration_since(self.media_start);
-        // RTP timestamp in the codec clock (90 kHz for video).
-        let ticks = (elapsed.as_micros() as u64) * freq.get() as u64 / 1_000_000;
-        let rtp_time = MediaTime::new(ticks, freq);
+        let rtp_time = MediaTime::new(self.video_clock.stamp(now), freq);
 
         if let Some(writer) = self.rtc.writer(mid) {
             writer.write(pt, now, rtp_time, au)?;
         }
         Ok(())
+    }
+
+    /// Host: a point in the video, for a ctl message to say where it takes
+    /// effect (plans/10 §10 F3, `hstate`'s `from`): every video frame already
+    /// sent, on any stream, has an earlier RTP timestamp than the one
+    /// returned, and every frame sent from now on this one or a later one.
+    /// Strict both ways even within one clock tick: the mark is one tick past
+    /// the last frame sent, and later frames are held to at least the mark,
+    /// which runs ahead of the clock by microseconds at most (a tick is
+    /// about 11 µs; marks are rare, one per change of the host's screen).
+    /// Every stream shares the one clock, so the
+    /// mark holds for all of them. The low 32 bits, as in the RTP header.
+    pub fn video_mark(&mut self) -> u32 {
+        let mark = self.video_clock.mark(Instant::now());
+        // The RTP header carries the low 32 bits (str0m writes
+        // `rtp_time.numer() as u32`); the receiver compares in serial
+        // arithmetic, so the truncation is the wire value itself.
+        mark as u32
     }
 
     /// Viewer: ask the sender for a fresh keyframe via native RTCP PLI. (The
@@ -326,6 +399,9 @@ impl Transport {
                     keyframe: d.is_keyframe(),
                     contiguous: d.contiguous,
                     data: d.data.to_vec(),
+                    // The header's timestamp, which str0m extends to 64 bits
+                    // on receipt; its low 32 bits are what the host sent.
+                    rtp: d.time.numer() as u32,
                 })
             }
             Event::KeyframeRequest(r) => Some(Inbound::KeyframeRequest(self.slot_of(r.mid)?)),
@@ -379,6 +455,44 @@ pub fn video_mids_in_sdp(sdp: &str) -> Vec<Mid> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod video_clock_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A mark splits the video in two: everything stamped before it is
+    /// earlier, everything after it is not — also within one clock tick.
+    #[test]
+    fn a_mark_is_after_every_frame_before_it_and_no_later_than_any_after_it() {
+        let t0 = Instant::now();
+        let mut c = VideoClock::new(t0);
+        assert_eq!(c.mark(t0), 0, "a mark before any frame is the clock");
+        let ms = |n| t0 + Duration::from_millis(n);
+        let a = c.stamp(ms(10));
+        assert_eq!(a, 900, "90 kHz");
+        // Same instant: the frame before and the one after are told apart.
+        let m = c.mark(ms(10));
+        assert_eq!(m, a + 1);
+        let b = c.stamp(ms(10));
+        assert_eq!(b, m, "held to the mark, one tick on");
+        // Later frames follow the clock again.
+        assert_eq!(c.stamp(ms(20)), 1800);
+        assert_eq!(c.mark(ms(30)), 2700);
+    }
+
+    /// A clock that reads earlier than the last frame (it cannot, being
+    /// monotonic, but a mark may not depend on that) still marks after it.
+    #[test]
+    fn a_mark_never_goes_back() {
+        let t0 = Instant::now();
+        let mut c = VideoClock::new(t0);
+        let last = c.stamp(t0 + Duration::from_millis(50));
+        let m = c.mark(t0 + Duration::from_millis(40));
+        assert!(m > last);
+        assert!(c.stamp(t0 + Duration::from_millis(45)) >= m);
+    }
 }
 
 #[cfg(test)]

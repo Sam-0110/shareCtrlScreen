@@ -139,6 +139,20 @@ pub enum ControlMsg {
         /// strings in [`hstate`]; unknown values are shown generically.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         why: Option<String>,
+        /// Where this state starts in the video (plans/10 §10 F3): the RTP
+        /// timestamp (the 90 kHz video clock, as sent) from which every video
+        /// stream of the session shows this state. Every frame the host sent
+        /// before this message has an earlier timestamp, every frame after it
+        /// this one or a later one ([`hstate::video_at_or_after`]). Video and
+        /// the ctl channel are not ordered against each other, so this is how
+        /// a viewer tells, at the end of a block, a late frame from before it
+        /// from the host's first frame after it. 32-bit RTP time compares
+        /// the right way only within about 6.6 hours, so a viewer compares
+        /// with it only for as long as a frame can be in flight (seconds),
+        /// never across a long block. Absent from a host before F3; a viewer
+        /// before F3 ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<u32>,
     },
 }
 
@@ -189,6 +203,17 @@ pub mod hstate {
     pub const WHY_AGENT: &str = "agent";
     /// `blocked`: a view-only viewer is not shown secure screens.
     pub const WHY_VIEW_ONLY: &str = "view-only";
+
+    /// Whether video with RTP timestamp `ts` comes at or after `from` (a
+    /// [`ControlMsg::HostState`] `from`). RTP timestamps are 32 bits and
+    /// wrap (about every 13 hours at 90 kHz), so they are compared in serial
+    /// number arithmetic (RFC 1982 §3.2, as RFC 3550 §5.1 asks of
+    /// timestamps): `ts` is at or after `from` when it lies less than half
+    /// the number space ahead of it.
+    pub fn video_at_or_after(ts: u32, from: u32) -> bool {
+        // Half the space or more ahead is behind.
+        ts.wrapping_sub(from) < 1 << 31
+    }
 }
 
 /// A monitor streamed to a pop-out window (see [`ControlMsg::Displays`]).
@@ -316,6 +341,7 @@ mod tests {
             screen: HostScreen::Normal,
             kind: None,
             why: None,
+            from: None,
         };
         assert_eq!(
             serde_json::to_string(&normal).unwrap(),
@@ -325,6 +351,7 @@ mod tests {
             screen: HostScreen::Blocked,
             kind: None,
             why: Some(hstate::WHY_UNSUPPORTED.into()),
+            from: None,
         };
         let s = serde_json::to_string(&blocked).unwrap();
         assert_eq!(
@@ -333,19 +360,20 @@ mod tests {
         );
         assert!(matches!(
             serde_json::from_str::<ControlMsg>(&s).unwrap(),
-            ControlMsg::HostState { screen: HostScreen::Blocked, kind: None, why: Some(ref w) }
+            ControlMsg::HostState { screen: HostScreen::Blocked, kind: None, why: Some(ref w), from: None }
                 if w == "unsupported"
         ));
         let secure = ControlMsg::HostState {
             screen: HostScreen::Secure,
             kind: Some(hstate::KIND_LOCK.into()),
             why: None,
+            from: None,
         };
         let s = serde_json::to_string(&secure).unwrap();
         assert_eq!(s, r#"{"t":"hstate","screen":"secure","kind":"lock"}"#);
         assert!(matches!(
             serde_json::from_str::<ControlMsg>(&s).unwrap(),
-            ControlMsg::HostState { screen: HostScreen::Secure, kind: Some(ref k), why: None }
+            ControlMsg::HostState { screen: HostScreen::Secure, kind: Some(ref k), why: None, from: None }
                 if k == "lock"
         ));
     }
@@ -360,7 +388,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             m,
-            ControlMsg::HostState { screen: HostScreen::Normal, kind: Some(ref k), why: Some(ref w) }
+            ControlMsg::HostState { screen: HostScreen::Normal, kind: Some(ref k), why: Some(ref w), .. }
                 if k == "kiosk" && w == "later"
         ));
         assert!(matches!(
@@ -368,7 +396,8 @@ mod tests {
             ControlMsg::HostState {
                 screen: HostScreen::Blocked,
                 kind: None,
-                why: None
+                why: None,
+                from: None
             }
         ));
         for screen in [HostScreen::Normal, HostScreen::Secure, HostScreen::Blocked] {
@@ -377,6 +406,43 @@ mod tests {
                 format!("\"{}\"", screen.as_str())
             );
         }
+    }
+
+    /// F3: a host stamps where its state starts in the video; a viewer from
+    /// before F3 ignores the field (it parses with or without it, above), and
+    /// one from after reads its absence as a host from before.
+    #[test]
+    fn host_state_carries_where_it_starts_in_the_video() {
+        let normal = ControlMsg::HostState {
+            screen: HostScreen::Normal,
+            kind: None,
+            why: None,
+            from: Some(4_000_000_000),
+        };
+        let s = serde_json::to_string(&normal).unwrap();
+        assert_eq!(s, r#"{"t":"hstate","screen":"normal","from":4000000000}"#);
+        assert!(matches!(
+            serde_json::from_str::<ControlMsg>(&s).unwrap(),
+            ControlMsg::HostState {
+                screen: HostScreen::Normal,
+                from: Some(4_000_000_000),
+                ..
+            }
+        ));
+    }
+
+    /// RTP time wraps: a frame just after the wrap is still after a mark
+    /// just before it, and one just before a mark is not at or after it.
+    #[test]
+    fn video_is_compared_with_the_mark_across_the_wrap() {
+        use hstate::video_at_or_after;
+        assert!(video_at_or_after(1000, 1000));
+        assert!(video_at_or_after(1001, 1000));
+        assert!(!video_at_or_after(999, 1000));
+        assert!(video_at_or_after(5, u32::MAX - 5));
+        assert!(!video_at_or_after(u32::MAX - 5, 5));
+        assert!(video_at_or_after(1000u32.wrapping_add((1 << 31) - 1), 1000));
+        assert!(!video_at_or_after(1000u32.wrapping_add(1 << 31), 1000));
     }
 
     /// `hstate` shares the ctl channel with input: no tag may collide, or an

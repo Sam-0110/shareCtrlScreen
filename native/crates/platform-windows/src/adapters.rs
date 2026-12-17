@@ -649,6 +649,19 @@ impl VideoEncoder for MfEncoder {
     fn force_keyframe(&mut self) {
         self.inner.force_keyframe();
     }
+
+    fn encode_again(&mut self) -> Result<Option<Vec<EncodedUnit>>, CodecError> {
+        let units = self.inner.encode_again().map_err(codec_err)?;
+        Ok(units.map(|units| {
+            units
+                .into_iter()
+                .map(|u| EncodedUnit {
+                    data: u.data,
+                    keyframe: u.keyframe,
+                })
+                .collect()
+        }))
+    }
 }
 
 struct MfDecoder {

@@ -477,6 +477,9 @@ pub struct MockEncoder {
     cfg: EncoderConfig,
     force_key: bool,
     encoded: u64,
+    /// What the last frame given to `encode` was (its size and stamp), for
+    /// `encode_again`.
+    last: Option<(u32, u32, u64)>,
 }
 
 impl MockEncoder {
@@ -499,16 +502,35 @@ impl VideoEncoder for MockEncoder {
             ));
         };
         let stamp = read_stamp(plane0.data).unwrap_or(0);
+        self.last = Some((frame.width, frame.height, stamp));
+        Ok(self.emit(frame.width, frame.height, stamp))
+    }
+
+    fn set_bitrate(&mut self, bps: u32) -> Result<(), CodecError> {
+        self.cfg.bitrate_bps = bps;
+        Ok(())
+    }
+
+    fn force_keyframe(&mut self) {
+        self.force_key = true;
+    }
+
+    fn encode_again(&mut self) -> Result<Option<Vec<EncodedUnit>>, CodecError> {
+        let Some((width, height, stamp)) = self.last else {
+            return Ok(None);
+        };
+        self.force_key = true;
+        Ok(Some(self.emit(width, height, stamp)))
+    }
+}
+
+impl MockEncoder {
+    /// The access unit for a frame of this size and stamp.
+    fn emit(&mut self, width: u32, height: u32, stamp: u64) -> Vec<EncodedUnit> {
         let key = self.encoded == 0 || std::mem::take(&mut self.force_key);
         self.encoded += 1;
 
-        let header = format!(
-            "{MAGIC}:{}:{}:{}:{}:",
-            u8::from(key),
-            frame.width,
-            frame.height,
-            stamp
-        );
+        let header = format!("{MAGIC}:{}:{width}:{height}:{stamp}:", u8::from(key));
         // Padding to the bitrate budget; hex digits keep the payload free of
         // zero bytes so it can never contain a start code.
         let pad = self.payload_len(key).saturating_sub(header.len());
@@ -528,19 +550,10 @@ impl VideoEncoder for MockEncoder {
         }
         out.extend_from_slice(&START);
         out.extend_from_slice(&nal);
-        Ok(vec![EncodedUnit {
+        vec![EncodedUnit {
             data: out,
             keyframe: key,
-        }])
-    }
-
-    fn set_bitrate(&mut self, bps: u32) -> Result<(), CodecError> {
-        self.cfg.bitrate_bps = bps;
-        Ok(())
-    }
-
-    fn force_keyframe(&mut self) {
-        self.force_key = true;
+        }]
     }
 }
 
@@ -640,6 +653,7 @@ impl CodecFactory for MockCodecFactory {
             cfg,
             force_key: false,
             encoded: 0,
+            last: None,
         }))
     }
     fn new_decoder(
@@ -1607,6 +1621,35 @@ mod tests {
         enc.force_keyframe();
         let u = enc.encode(&Frame::bgra(8, 2, &px, 32)).unwrap();
         assert!(u[0].keyframe);
+    }
+
+    /// F3: the last frame again, as a keyframe of the same picture; nothing
+    /// before any frame was given.
+    #[test]
+    fn mock_encoder_encodes_its_last_frame_again_as_a_keyframe() {
+        let f = MockCodecFactory;
+        let mut enc = f.new_encoder(None, EncoderConfig::default()).unwrap();
+        let mut dec = f.new_decoder(None, Codec::H264, 2, 2).unwrap();
+        assert!(enc.encode_again().unwrap().is_none(), "nothing given yet");
+        let mut px = vec![0u8; 8 * 2 * 4];
+        for stamp in [5u64, 6] {
+            px[..8].copy_from_slice(&stamp.to_le_bytes());
+            enc.encode(&Frame::bgra(8, 2, &px, 32)).unwrap();
+        }
+        let again = enc.encode_again().unwrap().expect("a frame was given");
+        assert_eq!(again.len(), 1);
+        assert!(again[0].keyframe);
+        let frame = dec
+            .decode(&again[0].data, true, 0)
+            .unwrap()
+            .expect("a keyframe decodes on its own");
+        let FrameData::Cpu { plane0, .. } = frame.data else {
+            panic!()
+        };
+        assert_eq!(read_stamp(plane0.data), Some(6), "the last frame");
+        assert_eq!((frame.width, frame.height), (8, 2));
+        // Back to deltas afterwards.
+        assert!(!enc.encode(&Frame::bgra(8, 2, &px, 32)).unwrap()[0].keyframe);
     }
 
     #[test]

@@ -2786,9 +2786,12 @@ async fn connecting_to_an_already_locked_host_explains_the_missing_picture() {
 /// against each other, so frames from before the lock can still be on their
 /// way when the viewer has already heard both `blocked` and `normal` (seen in
 /// CI on a slow machine, where they came a second late). They must not be
-/// shown. The test hook hands the last frames from before the lock to the
-/// media loop once more after the lock is over, as late arrivals would come;
-/// the host's screen stays still, so nothing else arrives.
+/// shown — a keyframe among them neither, which before plans/10 §10 F3 could
+/// not be told from the host's restart keyframe: the host's mark on `normal`
+/// tells them apart. The test hook hands the last keyframe and frames from
+/// before the lock to the media loop once more after the lock is over, as
+/// late arrivals would come; the host's screen stays still, so nothing else
+/// arrives.
 #[cfg(feature = "test-hooks")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn video_from_before_the_lock_that_arrives_after_it_is_not_shown() {
@@ -2882,6 +2885,130 @@ async fn a_frame_from_before_the_lock_is_never_shown_again() {
         after.iter().all(|st| st.is_some_and(|n| n >= LOCK_AT)),
         "a frame from before the lock was repainted (K21): {after:?}"
     );
+}
+
+/// plans/10 §10 F3, the other order: the host's first frame after a lock can
+/// arrive before the lock's end does. It is decoded while the viewer still
+/// shows the lock; with the host's mark on `normal` it is known to be from
+/// after the lock, kept, and shown at the end — here the only frame there
+/// is, as the screen stays still after it. Before F3 the viewer dropped it
+/// and had to ask the host for another keyframe, which a still screen could
+/// not answer; it now asks for nothing, so the host encodes nothing more.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_hosts_first_frame_after_a_lock_is_shown_when_it_arrives_first() {
+    // ~2 s into the stream: time to hold the host's `hstate` first.
+    const LOCK_AT: u64 = 60;
+    let relay = start_relay().await;
+    let host = start_peer_with("first-host", &relay, |p| {
+        // One frame after the lock (the restart keyframe), then still.
+        p.capture.static_after = Some(LOCK_AT + 1);
+        p.capture.outage = Some(platform_api::mock::MockOutage {
+            at: LOCK_AT,
+            failed_reinits: 4,
+            refused: Some(platform_api::BlockReason::NotSupported),
+            relost: 0,
+        });
+    });
+    let viewer = start_peer("first-viewer", &relay);
+    let t = Duration::from_secs(15);
+    eventually("both registered", t, || {
+        host.engine.server_connected() && viewer.engine.server_connected()
+    })
+    .await;
+    viewer.open(&host.uuid);
+    let surface = viewer.platform.surface.clone();
+    eventually("the video is shown", t, || {
+        !surface.state().presented.is_empty()
+    })
+    .await;
+    // `blocked` and `normal` each arrive 600 ms late: the restart keyframe,
+    // sent about a second into the lock, comes between them.
+    host.engine.test_hold_host_state(600);
+    eventually("the host says it is locked", t, || {
+        host_screens(&viewer).iter().any(|e| e == BLOCKED)
+    })
+    .await;
+    let before = surface.state().presented.len();
+    eventually("the host says it is back", t, || {
+        host_screens(&viewer).last().map(String::as_str) == Some(NORMAL)
+    })
+    .await;
+    // The restart keyframe went out 600 ms before `normal` arrived.
+    let units = host.engine.test_main_units().expect("a host session");
+    eventually("the host's first frame after the lock is shown", t, || {
+        surface.state().presented[before..]
+            .iter()
+            .any(|p| p.stamp == Some(LOCK_AT))
+    })
+    .await;
+    // Long past the viewer's 300 ms wait before it would ask again.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        host.engine.test_main_units(),
+        Some(units),
+        "the viewer dropped the frame it had and asked for another (F3)"
+    );
+    let s = surface.state();
+    let after: Vec<Option<u64>> = s.presented[before..].iter().map(|p| p.stamp).collect();
+    assert!(
+        after.iter().all(|st| *st == Some(LOCK_AT)),
+        "only the frame from after the lock is shown after it: {after:?}"
+    );
+}
+
+/// plans/10 §10 F3: a keyframe request on a still screen is answered with the
+/// screen's last frame, encoded again. A window popped out of a monitor whose
+/// picture no longer changes asks for a keyframe when it opens, after the
+/// frames its stream sent while it was not open yet; before F3 the host had
+/// no new frame to encode and the window stayed black until that monitor
+/// changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_still_monitor_in_a_popout_window_shows_its_picture() {
+    const STILL_AFTER: u64 = 10;
+    let relay = start_relay().await;
+    let second = platform_api::DisplayInfo {
+        id: "mock-1".into(),
+        name: "Second".into(),
+        x: 640,
+        y: 0,
+        width: 800,
+        height: 600,
+        scale: 1.0,
+        primary: false,
+    };
+    let host = start_peer_with("still-pop-host", &relay, |p| {
+        p.extra_displays.push(second.clone());
+        // Every screen goes still a third of a second into its stream.
+        p.capture.static_after = Some(STILL_AFTER);
+    });
+    let viewer = start_peer("still-pop-viewer", &relay);
+    let t = Duration::from_secs(15);
+    eventually("both registered", t, || {
+        host.engine.server_connected() && viewer.engine.server_connected()
+    })
+    .await;
+    let id = viewer.open(&host.uuid);
+    eventually("main window presenting", t, || {
+        viewer.last_displays().is_some_and(|d| d.2)
+            && !viewer.platform.surface.state().presented.is_empty()
+    })
+    .await;
+    viewer.engine.popout_display(id, "mock-1".into());
+    eventually("pop-out announced", t, || {
+        *viewer.popouts.lock().unwrap() == vec![(1, "mock-1".to_string())]
+    })
+    .await;
+    // Its stream sends its frames and goes still, with no window to show
+    // them yet; and the host's keyframe gap (1 s) passes.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let pop = platform_api::mock::MockSurface::new((800, 600));
+    assert!(viewer.engine.attach_popout(id, 1, pop.clone()).is_some());
+    eventually("the pop-out shows the monitor's last picture", t, || {
+        let s = pop.state();
+        s.visible && s.presented.iter().any(|p| p.stamp == Some(STILL_AFTER - 1))
+    })
+    .await;
 }
 
 /// K13 (review decision): the screen state belongs to the session. With the

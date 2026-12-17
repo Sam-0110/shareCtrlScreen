@@ -80,8 +80,9 @@ pub(crate) struct HostCtx {
     pub hstate: bool,
 }
 
-/// The `hstate` message for `state` (10a §3.2).
-pub(crate) fn host_state_msg(state: ScreenState) -> protocol::ControlMsg {
+/// The `hstate` message for `state` (10a §3.2), starting in the video at
+/// `from` (plans/10 §10 F3).
+pub(crate) fn host_state_msg(state: ScreenState, from: u32) -> protocol::ControlMsg {
     let (screen, kind, why) = match state {
         ScreenState::Normal => (protocol::HostScreen::Normal, None, None),
         ScreenState::Secure(k) => (
@@ -108,6 +109,7 @@ pub(crate) fn host_state_msg(state: ScreenState) -> protocol::ControlMsg {
         screen,
         kind: kind.map(str::to_string),
         why: why.map(str::to_string),
+        from: Some(from),
     }
 }
 
@@ -224,11 +226,23 @@ impl SessionScreen {
 /// Transport thread: the `hstate` to queue now, if the session's screen
 /// state changed — `None` for a viewer that did not advertise `hstate` (an
 /// older one is never sent it; the change is still taken, so the host's own
-/// record stays current).
-pub(crate) fn pending_hstate(shared: &Shared, hstate: bool) -> Option<Vec<u8>> {
+/// record stays current). `mark` is the transport's video mark
+/// (`Transport::video_mark`), taken only for a message that is sent.
+///
+/// Why the mark is exact (plans/10 §10 F3): a stream sends its frames into
+/// the transport's queue before it records a state, and the transport thread
+/// takes the state before it drains the queue, all of it, in the same pass.
+/// So every frame encoded before a block started went out before the
+/// `blocked` that reports it, and so before the mark of the `normal` that
+/// ends it; and a stream encodes nothing while its screen is blocked.
+pub(crate) fn pending_hstate(
+    shared: &Shared,
+    hstate: bool,
+    mark: impl FnOnce() -> u32,
+) -> Option<Vec<u8>> {
     // Taken under the lock, serialised after it is released.
     let change = shared.host_screen.lock().take_change()?;
-    hstate.then(|| serde_json::to_vec(&host_state_msg(change)).unwrap_or_default())
+    hstate.then(|| serde_json::to_vec(&host_state_msg(change, mark())).unwrap_or_default())
 }
 
 /// A pop-out stream's contribution ends with its loop, however it ends.
@@ -725,6 +739,13 @@ pub(crate) fn host_media_loop(
     // Since when the re-created capture keeps being lost at once: the loss and
     // the recovery are logged once each, not on every retry.
     let mut relost_since: Option<std::time::Instant> = None;
+    // The last frame the encoder was given is still what the screen shows
+    // (plans/10 §10 F3): set when a captured frame is encoded, cleared when
+    // the capture is lost (what follows may be another screen: the lock
+    // screen, or the desktop after it), when the encoder is replaced (it has
+    // no last frame) and when an encode fails. Only then may a keyframe
+    // request on a still screen be answered with that frame encoded again.
+    let mut last_input_is_screen = false;
 
     // Keyframe rate limiting + attribution (see the emit site below). The first
     // keyframe must not be delayed, so start the clock a full gap in the past.
@@ -824,6 +845,7 @@ pub(crate) fn host_media_loop(
                                     // Encoder first: it may hold a reference into
                                     // the old capture's device.
                                     encoder = e;
+                                    last_input_is_screen = false;
                                     // A new encoder (new size): its own sequence header comes next.
                                     av1.encoder_changed();
                                     cap = new_cap;
@@ -920,6 +942,7 @@ pub(crate) fn host_media_loop(
             match codecs.new_encoder(cap.device(), cfg) {
                 Ok(e) => {
                     encoder = e;
+                    last_input_is_screen = false;
                     // A new encoder (new size): its own sequence header comes next.
                     av1.encoder_changed();
                     encoder.force_keyframe(); // new SPS/PPS — restart the decoder
@@ -987,7 +1010,9 @@ pub(crate) fn host_media_loop(
                 );
             }
         }
-        match acquired {
+        // What the encoder produced this pass, if it was asked for anything,
+        // and whether that was a keyframe we asked for.
+        let encoded = match acquired {
             Ok(Some(frame)) => {
                 // Cursor moves travel out-of-band on the cursor channel and never
                 // wake the video encoder (§5a) — the viewer draws the sprite.
@@ -1064,48 +1089,53 @@ pub(crate) fn host_media_loop(
                     last_keyframe_at = std::time::Instant::now();
                 }
                 // BGRA→NV12 + encode happen inside the encoder path (§5b).
-                match encoder.encode(&frame.frame) {
-                    Ok(units) => {
-                        for u in units {
-                            sent += 1;
-                            #[cfg(feature = "test-hooks")]
-                            if main {
-                                shared.main_units.fetch_add(1, Ordering::SeqCst);
-                            }
-                            // Attribute every IDR. An IDR we did NOT ask for is
-                            // the encoder's own doing (Media Foundation runs its
-                            // own scene-change detection and honours GOPSize), and
-                            // that is the one keyframe source we cannot see from
-                            // the request side — so count it separately.
-                            if u.keyframe {
-                                if key_now {
-                                    requested_idr += 1;
-                                } else {
-                                    encoder_idr += 1;
-                                }
-                            }
-                            if sent == 1 || sent.is_multiple_of(120) {
-                                tracing::info!(
-                                    "host: encoded+sent AU #{sent} ({} bytes, keyframe={}, bitrate={}kbps)",
-                                    u.data.len(),
-                                    u.keyframe,
-                                    applied_bitrate / 1000
-                                );
-                            }
-                            let data = if codec == Codec::Av1 {
-                                av1.normalize(u.data, u.keyframe)
-                            } else {
-                                u.data
-                            };
-                            let _ = frame_tx.send((slot, data, u.keyframe));
-                        }
-                    }
-                    Err(e) => tracing::warn!("encode error: {e}"),
-                }
+                let result = encoder.encode(&frame.frame);
+                last_input_is_screen = result.is_ok();
+                // The units own their bytes: the frame goes back to the OS
+                // before they are sent.
                 drop(frame);
                 cap.release();
+                Some((result, key_now))
             }
-            Ok(None) => { /* §5a idle: WAIT_TIMEOUT, send nothing */ }
+            // §5a idle: WAIT_TIMEOUT, nothing changed, nothing to send —
+            // unless the viewer asked for a keyframe (plans/10 §10 F3). A
+            // still screen gives the capture no frame to answer it with, and
+            // a viewer that lost its picture (a lost keyframe, or the one that
+            // followed a lock arriving before the lock's end) would stay
+            // black until something on the screen changed. The encoder's last
+            // frame is the screen while nothing changed since, so it is
+            // encoded again, as a keyframe, under the same rate limit as any
+            // other. A backend that keeps no last frame says so, and the
+            // request waits for the next change, as it did before F3.
+            Ok(None) => {
+                if force_key.load(Ordering::SeqCst)
+                    && last_input_is_screen
+                    && last_keyframe_at.elapsed() >= MIN_KEYFRAME_GAP
+                {
+                    match encoder.encode_again() {
+                        Ok(Some(units)) => {
+                            tracing::debug!(
+                                "host: the screen is still; encoded its last frame again as \
+                                 a keyframe"
+                            );
+                            force_key.store(false, Ordering::SeqCst);
+                            last_keyframe_at = std::time::Instant::now();
+                            Some((Ok(units), true))
+                        }
+                        Ok(None) => {
+                            // Not asked again until a new frame is encoded.
+                            last_input_is_screen = false;
+                            None
+                        }
+                        Err(e) => {
+                            last_input_is_screen = false;
+                            Some((Err(e), true))
+                        }
+                    }
+                } else {
+                    None
+                }
+            }
             // The one recoverable error (mode change, display sleep, desktop
             // switch, or a service host off the input desktop — the W8 regression,
             // which the Windows backend maps here instead of ending the session).
@@ -1113,6 +1143,7 @@ pub(crate) fn host_media_loop(
             // and re-acquires the duplication; if that still fails (secure desktop
             // up), back off and keep trying until the desktop returns.
             Err(CaptureError::Lost) => {
+                last_input_is_screen = false;
                 if std::mem::take(&mut reinit_unproven) {
                     if relost_since.is_none() {
                         relost_since = Some(std::time::Instant::now());
@@ -1158,11 +1189,51 @@ pub(crate) fn host_media_loop(
                     cap_h = h;
                 }
                 encoder.force_keyframe(); // new surface — resync the viewer
+                None
             }
             Err(e) => {
                 tracing::warn!("capture: {e}");
                 break;
             }
+        };
+        match encoded {
+            Some((Ok(units), key_now)) => {
+                for u in units {
+                    sent += 1;
+                    #[cfg(feature = "test-hooks")]
+                    if main {
+                        shared.main_units.fetch_add(1, Ordering::SeqCst);
+                    }
+                    // Attribute every IDR. An IDR we did NOT ask for is
+                    // the encoder's own doing (Media Foundation runs its
+                    // own scene-change detection and honours GOPSize), and
+                    // that is the one keyframe source we cannot see from
+                    // the request side — so count it separately.
+                    if u.keyframe {
+                        if key_now {
+                            requested_idr += 1;
+                        } else {
+                            encoder_idr += 1;
+                        }
+                    }
+                    if sent == 1 || sent.is_multiple_of(120) {
+                        tracing::info!(
+                            "host: encoded+sent AU #{sent} ({} bytes, keyframe={}, bitrate={}kbps)",
+                            u.data.len(),
+                            u.keyframe,
+                            applied_bitrate / 1000
+                        );
+                    }
+                    let data = if codec == Codec::Av1 {
+                        av1.normalize(u.data, u.keyframe)
+                    } else {
+                        u.data
+                    };
+                    let _ = frame_tx.send((slot, data, u.keyframe));
+                }
+            }
+            Some((Err(e), _)) => tracing::warn!("encode error: {e}"),
+            None => {}
         }
     }
     Ok(())
@@ -1199,7 +1270,7 @@ mod tests {
     use std::time::Duration;
 
     fn wire(state: ScreenState) -> String {
-        serde_json::to_string(&host_state_msg(state)).unwrap()
+        serde_json::to_string(&host_state_msg(state, 7)).unwrap()
     }
 
     fn popout(id: &str) -> HostPopout {
@@ -1248,7 +1319,7 @@ mod tests {
     fn every_screen_state_has_its_wire_words() {
         assert_eq!(
             wire(ScreenState::Normal),
-            r#"{"t":"hstate","screen":"normal"}"#
+            r#"{"t":"hstate","screen":"normal","from":7}"#
         );
         for (k, word) in [
             (SecureKind::Lock, "lock"),
@@ -1257,7 +1328,7 @@ mod tests {
         ] {
             assert_eq!(
                 wire(ScreenState::Secure(k)),
-                format!(r#"{{"t":"hstate","screen":"secure","kind":"{word}"}}"#)
+                format!(r#"{{"t":"hstate","screen":"secure","kind":"{word}","from":7}}"#)
             );
         }
         for (r, word) in [
@@ -1268,7 +1339,7 @@ mod tests {
         ] {
             assert_eq!(
                 wire(ScreenState::Blocked(r)),
-                format!(r#"{{"t":"hstate","screen":"blocked","why":"{word}"}}"#)
+                format!(r#"{{"t":"hstate","screen":"blocked","why":"{word}","from":7}}"#)
             );
         }
     }
@@ -1345,18 +1416,23 @@ mod tests {
     fn an_old_viewer_never_receives_hstate() {
         let shared = crate::session::Shared::default();
         shared.host_screen.lock().observe(0, BLOCKED);
-        assert!(pending_hstate(&shared, false).is_none());
+        let no_mark = || -> u32 { panic!("no mark is taken for a message not sent") };
+        assert!(pending_hstate(&shared, false, no_mark).is_none());
         assert_eq!(shared.host_screen.lock().state(), BLOCKED);
         shared.host_screen.lock().observe(0, ScreenState::Normal);
-        let msg = pending_hstate(&shared, true).expect("a change");
+        let msg = pending_hstate(&shared, true, || 42).expect("a change");
         assert!(matches!(
             serde_json::from_slice::<ControlMsg>(&msg).unwrap(),
             ControlMsg::HostState {
                 screen: HostScreen::Normal,
+                from: Some(42),
                 ..
             }
         ));
-        assert!(pending_hstate(&shared, true).is_none(), "change-only");
+        assert!(
+            pending_hstate(&shared, true, no_mark).is_none(),
+            "change-only"
+        );
     }
 
     #[test]
